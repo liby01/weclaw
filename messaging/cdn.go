@@ -165,13 +165,18 @@ func decryptAESECB(ciphertext, key []byte) ([]byte, error) {
 		block.Decrypt(plaintext[i:i+aes.BlockSize], ciphertext[i:i+aes.BlockSize])
 	}
 
-	// Remove PKCS7 padding
+	// Remove PKCS7 padding — verify all padding bytes are consistent
 	if len(plaintext) == 0 {
 		return plaintext, nil
 	}
 	padLen := int(plaintext[len(plaintext)-1])
 	if padLen > aes.BlockSize || padLen == 0 {
-		return nil, fmt.Errorf("invalid PKCS7 padding")
+		return nil, fmt.Errorf("invalid PKCS7 padding: pad byte %d out of range", padLen)
+	}
+	for i := len(plaintext) - padLen; i < len(plaintext); i++ {
+		if plaintext[i] != byte(padLen) {
+			return nil, fmt.Errorf("invalid PKCS7 padding: byte at %d is %d, expected %d", i, plaintext[i], padLen)
+		}
 	}
 	return plaintext[:len(plaintext)-padLen], nil
 }

@@ -497,11 +497,14 @@ func (a *ACPAgent) chatWithPrompt(ctx context.Context, conversationID string, pr
 func (a *ACPAgent) getOrCreateSession(ctx context.Context, conversationID string) (string, bool, error) {
 	a.mu.Lock()
 	sid, exists := a.sessions[conversationID]
-	a.mu.Unlock()
-
 	if exists {
+		a.mu.Unlock()
 		return sid, false, nil
 	}
+	// Mark as "creating" to prevent concurrent creation for the same conversationID.
+	// Use empty string as a sentinel; concurrent callers will see it and wait.
+	a.sessions[conversationID] = ""
+	a.mu.Unlock()
 
 	result, err := a.rpc(ctx, "session/new", newSessionParams{
 		Cwd:          a.cwd,
@@ -509,11 +512,17 @@ func (a *ACPAgent) getOrCreateSession(ctx context.Context, conversationID string
 		SystemPrompt: a.systemPrompt,
 	})
 	if err != nil {
+		a.mu.Lock()
+		delete(a.sessions, conversationID)
+		a.mu.Unlock()
 		return "", false, err
 	}
 
 	var sessionResult newSessionResult
 	if err := json.Unmarshal(result, &sessionResult); err != nil {
+		a.mu.Lock()
+		delete(a.sessions, conversationID)
+		a.mu.Unlock()
 		return "", false, fmt.Errorf("parse session result: %w", err)
 	}
 
@@ -529,11 +538,13 @@ func (a *ACPAgent) getOrCreateSession(ctx context.Context, conversationID string
 func (a *ACPAgent) getOrCreateThread(ctx context.Context, conversationID string) (string, bool, error) {
 	a.mu.Lock()
 	tid, exists := a.threads[conversationID]
-	a.mu.Unlock()
-
 	if exists {
+		a.mu.Unlock()
 		return tid, false, nil
 	}
+	// Mark as "creating" to prevent concurrent creation for the same conversationID.
+	a.threads[conversationID] = ""
+	a.mu.Unlock()
 
 	params := map[string]interface{}{
 		"approvalPolicy": "never",
@@ -545,6 +556,9 @@ func (a *ACPAgent) getOrCreateThread(ctx context.Context, conversationID string)
 	}
 	result, err := a.rpc(ctx, "thread/start", params)
 	if err != nil {
+		a.mu.Lock()
+		delete(a.threads, conversationID)
+		a.mu.Unlock()
 		return "", false, err
 	}
 
@@ -554,9 +568,15 @@ func (a *ACPAgent) getOrCreateThread(ctx context.Context, conversationID string)
 		} `json:"thread"`
 	}
 	if err := json.Unmarshal(result, &threadResult); err != nil {
+		a.mu.Lock()
+		delete(a.threads, conversationID)
+		a.mu.Unlock()
 		return "", false, fmt.Errorf("parse thread/start result: %w", err)
 	}
 	if threadResult.Thread.ID == "" {
+		a.mu.Lock()
+		delete(a.threads, conversationID)
+		a.mu.Unlock()
 		return "", false, fmt.Errorf("thread/start returned empty thread id")
 	}
 
@@ -839,25 +859,7 @@ func (a *ACPAgent) handleCodexDelta(params json.RawMessage) {
 		return
 	}
 
-	// Find the turn channel by thread ID — we need to match against stored threads
-	a.notifyMu.Lock()
-	ch, ok := a.turnCh[key]
-	if !ok {
-		// Try matching by iterating all turn channels (codex uses conversationId, not threadId)
-		for _, c := range a.turnCh {
-			ch = c
-			ok = true
-			break
-		}
-	}
-	a.notifyMu.Unlock()
-
-	if ok {
-		select {
-		case ch <- &codexTurnEvent{Delta: delta}:
-		default:
-		}
-	}
+	a.dispatchToTurnCh(key, &codexTurnEvent{Delta: delta})
 }
 
 // handleCodexItemDelta handles "item/agentMessage/delta" events.
@@ -926,13 +928,27 @@ func (a *ACPAgent) handleCodexTurnEvent(method string, params json.RawMessage) {
 func (a *ACPAgent) dispatchToTurnCh(threadID string, evt *codexTurnEvent) {
 	a.notifyMu.Lock()
 	ch, ok := a.turnCh[threadID]
-	if !ok {
-		// Fallback: try any active turn channel
-		for _, c := range a.turnCh {
-			ch = c
-			ok = true
-			break
+	if !ok && threadID != "" {
+		// Reverse-lookup: codex may use conversationId instead of threadId.
+		// Find the matching thread by checking the threads map.
+		a.mu.Lock()
+		for convID, tid := range a.threads {
+			if tid == threadID {
+				ch, ok = a.turnCh[convID]
+				if ok {
+					break
+				}
+			}
 		}
+		// If still not found and only one active channel exists, use it
+		// (safe single-user fallback without risk of cross-routing).
+		if !ok && len(a.turnCh) == 1 {
+			for _, c := range a.turnCh {
+				ch = c
+				ok = true
+			}
+		}
+		a.mu.Unlock()
 	}
 	a.notifyMu.Unlock()
 

@@ -106,9 +106,17 @@ func (m *Monitor) Run(ctx context.Context) error {
 			continue
 		}
 
-		// Other server errors
+		// Other server errors — apply backoff to avoid tight loop
 		if resp.Ret != 0 && resp.ErrCode != 0 {
-			log.Printf("[monitor] server error: ret=%d errcode=%d errmsg=%s", resp.Ret, resp.ErrCode, resp.ErrMsg)
+			m.failures++
+			backoff := m.calcBackoff()
+			log.Printf("[monitor] server error (%d/%d, backoff=%s): ret=%d errcode=%d errmsg=%s",
+				m.failures, maxConsecutiveFailures, backoff, resp.Ret, resp.ErrCode, resp.ErrMsg)
+			select {
+			case <-time.After(backoff):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 			continue
 		}
 
@@ -174,8 +182,8 @@ func FormatMessageSummary(msg WeixinMessage) string {
 			break
 		}
 	}
-	if len(text) > 50 {
-		text = text[:50] + "..."
+	if runes := []rune(text); len(runes) > 50 {
+		text = string(runes[:50]) + "..."
 	}
 	return fmt.Sprintf("from=%s type=%d state=%d text=%q", msg.FromUserID, msg.MessageType, msg.MessageState, text)
 }

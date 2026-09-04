@@ -29,6 +29,24 @@ type AgentMeta struct {
 	Model   string
 }
 
+// coalesceWindow is the time to wait for additional message parts (e.g., image
+// following text) from the same user before dispatching to the agent.
+// Only needs to cover the gap between WeChat protocol messages (~100-200ms);
+// media downloads are deferred to dispatch time.
+const coalesceWindow = 500 * time.Millisecond
+
+// pendingMessage holds buffered message parts waiting for the coalesce window.
+// Raw messages are stored so that expensive media downloads happen only once
+// at dispatch time, keeping the coalesce window short.
+type pendingMessage struct {
+	text            string
+	rawMsgs         []ilink.WeixinMessage // raw messages with media references (downloaded at dispatch)
+	client          *ilink.Client
+	msg             ilink.WeixinMessage // last message (for contextToken etc.)
+	conversationKey string
+	timer           *time.Timer
+}
+
 // Handler processes incoming WeChat messages and dispatches replies.
 type Handler struct {
 	mu            sync.RWMutex
@@ -43,6 +61,9 @@ type Handler struct {
 	contextTokens sync.Map   // map[userID]contextToken
 	saveDir       string     // directory to save images/files to
 	seenMsgs      sync.Map   // map[int64]time.Time — dedup by message_id
+
+	pendingMu sync.Mutex
+	pending   map[string]*pendingMessage // conversationKey -> buffered parts
 }
 
 // NewHandler creates a new message handler.
@@ -52,6 +73,7 @@ func NewHandler(factory AgentFactory, saveDefault SaveDefaultFunc) *Handler {
 		agentWorkDirs: make(map[string]string),
 		factory:       factory,
 		saveDefault:   saveDefault,
+		pending:       make(map[string]*pendingMessage),
 	}
 }
 
@@ -281,10 +303,16 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 		return
 	}
 
-	// Deduplicate by message_id to avoid processing the same message multiple times
+	// Build a conversation key that is unique per bot+user pair to prevent
+	// session cross-contamination when multiple bot accounts are active.
+	botID := client.BotID()
+	conversationKey := botID + ":" + msg.FromUserID
+
+	// Deduplicate by bot+message_id to avoid processing the same message twice
 	// (voice messages may trigger multiple finish-state updates)
 	if msg.MessageID != 0 {
-		if _, loaded := h.seenMsgs.LoadOrStore(msg.MessageID, time.Now()); loaded {
+		dedupeKey := fmt.Sprintf("%s:%d", botID, msg.MessageID)
+		if _, loaded := h.seenMsgs.LoadOrStore(dedupeKey, time.Now()); loaded {
 			return
 		}
 		// Clean up old entries periodically (fire-and-forget)
@@ -300,18 +328,18 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 		}
 	}
 
-	// Build multi-modal content from media items (images, files, videos)
-	mediaContent := h.extractMediaContent(ctx, msg)
+	// Check if message has media items (don't download yet — defer to dispatch)
+	hasMedia := msgHasMedia(msg)
 
-	if text == "" && len(mediaContent) == 0 {
+	if text == "" && !hasMedia {
 		log.Printf("[handler] received non-text message from %s, skipping", msg.FromUserID)
 		return
 	}
 
-	log.Printf("[handler] received from %s: %q", msg.FromUserID, truncate(text, 80))
+	log.Printf("[handler] received from %s (bot=%s): %q (media=%t)", msg.FromUserID, botID, truncate(text, 80), hasMedia)
 
 	// Store context token for this user
-	h.contextTokens.Store(msg.FromUserID, msg.ContextToken)
+	h.contextTokens.Store(conversationKey, msg.ContextToken)
 
 	// Generate a clientID for this reply (used to correlate typing → finish)
 	clientID := NewClientID()
@@ -351,7 +379,7 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 		}
 		return
 	} else if trimmed == "/new" || trimmed == "/clear" {
-		reply := h.resetDefaultSession(ctx, msg.FromUserID)
+		reply := h.resetDefaultSession(ctx, conversationKey)
 		if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
 			log.Printf("[handler] failed to send reply to %s: %v", msg.FromUserID, err)
 		}
@@ -381,9 +409,9 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	// Route: "/agentname message" or "@agent1 @agent2 message" -> specific agent(s)
 	agentNames, message := h.parseCommand(text)
 
-	// No command prefix -> send to default agent
+	// No command prefix -> buffer for coalescing (text + image may arrive separately)
 	if len(agentNames) == 0 {
-		h.sendToDefaultAgent(ctx, client, msg, text, mediaContent, clientID)
+		h.coalesceAndDispatch(ctx, client, msg, conversationKey, text)
 		return
 	}
 
@@ -396,7 +424,7 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 			}
 		} else if len(agentNames) == 1 && !h.isKnownAgent(agentNames[0]) {
 			// Unknown agent -> forward to default
-			h.sendToDefaultAgent(ctx, client, msg, text, mediaContent, clientID)
+			h.coalesceAndDispatch(ctx, client, msg, conversationKey, text)
 		} else {
 			reply := "Usage: specify one agent to switch, or add a message to broadcast"
 			if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
@@ -415,7 +443,7 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	}
 	if len(knownNames) == 0 {
 		// No known agents -> forward entire text to default agent
-		h.sendToDefaultAgent(ctx, client, msg, text, mediaContent, clientID)
+		h.coalesceAndDispatch(ctx, client, msg, conversationKey, text)
 		return
 	}
 
@@ -426,17 +454,97 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 		}
 	}()
 
+	// For named agent commands, download media now and dispatch immediately
+	mediaContent := h.extractMediaContent(ctx, msg)
+
 	if len(knownNames) == 1 {
 		// Single agent
-		h.sendToNamedAgent(ctx, client, msg, knownNames[0], message, mediaContent, clientID)
+		h.sendToNamedAgent(ctx, client, msg, conversationKey, knownNames[0], message, mediaContent, clientID)
 	} else {
 		// Multi-agent broadcast: parallel dispatch, send replies as they arrive
-		h.broadcastToAgents(ctx, client, msg, knownNames, message, mediaContent)
+		h.broadcastToAgents(ctx, client, msg, conversationKey, knownNames, message, mediaContent)
 	}
 }
 
+// coalesceAndDispatch buffers message parts from the same user and waits briefly
+// for additional parts (e.g., image following text) before dispatching.
+// WeChat sends text and image as separate protocol messages. Raw messages are
+// buffered and media is downloaded only at dispatch time, keeping the coalesce
+// window short (~500ms) regardless of CDN download latency.
+func (h *Handler) coalesceAndDispatch(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, conversationKey, text string) {
+	h.pendingMu.Lock()
+	p, exists := h.pending[conversationKey]
+	if exists {
+		// Merge into existing pending message
+		if text != "" {
+			if p.text != "" {
+				p.text += "\n" + text
+			} else {
+				p.text = text
+			}
+		}
+		if msgHasMedia(msg) {
+			p.rawMsgs = append(p.rawMsgs, msg)
+		}
+		p.msg = msg
+		p.client = client
+		log.Printf("[handler] coalesced message part for %s (text=%t, hasMedia=%t)", conversationKey, text != "", msgHasMedia(msg))
+		p.timer.Reset(coalesceWindow)
+		h.pendingMu.Unlock()
+		return
+	}
+
+	// Create new pending message
+	pm := &pendingMessage{
+		text:            text,
+		client:          client,
+		msg:             msg,
+		conversationKey: conversationKey,
+	}
+	if msgHasMedia(msg) {
+		pm.rawMsgs = append(pm.rawMsgs, msg)
+	}
+	h.pending[conversationKey] = pm
+
+	// Start timer — when it fires, download media and dispatch the merged message
+	pm.timer = time.AfterFunc(coalesceWindow, func() {
+		h.pendingMu.Lock()
+		p := h.pending[conversationKey]
+		delete(h.pending, conversationKey)
+		h.pendingMu.Unlock()
+
+		if p == nil {
+			return
+		}
+
+		// Download media from all buffered raw messages (deferred to here)
+		var allMedia []agent.ContentBlock
+		for _, rawMsg := range p.rawMsgs {
+			media := h.extractMediaContent(ctx, rawMsg)
+			allMedia = append(allMedia, media...)
+		}
+
+		log.Printf("[handler] dispatching coalesced message for %s (text=%q, media=%d)", conversationKey, truncate(p.text, 40), len(allMedia))
+		clientID := NewClientID()
+		h.sendToDefaultAgent(ctx, p.client, p.msg, p.conversationKey, p.text, allMedia, clientID)
+	})
+
+	h.pendingMu.Unlock()
+}
+
+// msgHasMedia checks if a message contains media items without downloading them.
+func msgHasMedia(msg ilink.WeixinMessage) bool {
+	for _, item := range msg.ItemList {
+		switch item.Type {
+		case ilink.ItemTypeImage, ilink.ItemTypeFile, ilink.ItemTypeVideo:
+			return true
+		}
+	}
+	return false
+}
+
 // sendToDefaultAgent sends the message to the default agent and replies.
-func (h *Handler) sendToDefaultAgent(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, text string, media []agent.ContentBlock, clientID string) {
+func (h *Handler) sendToDefaultAgent(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, conversationKey, text string, media []agent.ContentBlock, clientID string) {
 	go func() {
 		if typingErr := SendTypingState(ctx, client, msg.FromUserID, msg.ContextToken); typingErr != nil {
 			log.Printf("[handler] failed to send typing state: %v", typingErr)
@@ -451,7 +559,7 @@ func (h *Handler) sendToDefaultAgent(ctx context.Context, client *ilink.Client, 
 	var reply string
 	if ag != nil {
 		var err error
-		reply, err = h.chatWithAgentMultiModal(ctx, ag, msg.FromUserID, text, media)
+		reply, err = h.chatWithAgentMultiModal(ctx, ag, conversationKey, text, media)
 		if err != nil {
 			reply = fmt.Sprintf("Error: %v", err)
 		}
@@ -464,7 +572,7 @@ func (h *Handler) sendToDefaultAgent(ctx context.Context, client *ilink.Client, 
 }
 
 // sendToNamedAgent sends the message to a specific agent and replies.
-func (h *Handler) sendToNamedAgent(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, name, message string, media []agent.ContentBlock, clientID string) {
+func (h *Handler) sendToNamedAgent(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, conversationKey, name, message string, media []agent.ContentBlock, clientID string) {
 	ag, agErr := h.getAgent(ctx, name)
 	if agErr != nil {
 		log.Printf("[handler] agent %q not available: %v", name, agErr)
@@ -473,7 +581,7 @@ func (h *Handler) sendToNamedAgent(ctx context.Context, client *ilink.Client, ms
 		return
 	}
 
-	reply, err := h.chatWithAgentMultiModal(ctx, ag, msg.FromUserID, message, media)
+	reply, err := h.chatWithAgentMultiModal(ctx, ag, conversationKey, message, media)
 	if err != nil {
 		reply = fmt.Sprintf("Error: %v", err)
 	}
@@ -482,7 +590,7 @@ func (h *Handler) sendToNamedAgent(ctx context.Context, client *ilink.Client, ms
 
 // broadcastToAgents sends the message to multiple agents in parallel.
 // Each reply is sent as a separate message with the agent name prefix.
-func (h *Handler) broadcastToAgents(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, names []string, message string, media []agent.ContentBlock) {
+func (h *Handler) broadcastToAgents(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, conversationKey string, names []string, message string, media []agent.ContentBlock) {
 	type result struct {
 		name  string
 		reply string
@@ -497,7 +605,7 @@ func (h *Handler) broadcastToAgents(ctx context.Context, client *ilink.Client, m
 				ch <- result{name: n, reply: fmt.Sprintf("Error: %v", err)}
 				return
 			}
-			reply, err := h.chatWithAgentMultiModal(ctx, ag, msg.FromUserID, message, media)
+			reply, err := h.chatWithAgentMultiModal(ctx, ag, conversationKey, message, media)
 			if err != nil {
 				ch <- result{name: n, reply: fmt.Sprintf("Error: %v", err)}
 				return
@@ -523,8 +631,16 @@ func (h *Handler) sendReplyWithMedia(ctx context.Context, client *ilink.Client, 
 
 	var sentPaths []string
 	var failedPaths []string
+	sentFileNames := make(map[string]bool) // track sent basenames to skip duplicates
 	for _, attachmentPath := range attachmentPaths {
+		baseName := filepath.Base(attachmentPath)
 		if !isAllowedAttachmentPath(attachmentPath, allowedRoots) {
+			// Skip if the same file was already sent from another (allowed) path
+			if sentFileNames[baseName] {
+				log.Printf("[handler] skipping duplicate attachment (already sent): %s", attachmentPath)
+				sentPaths = append(sentPaths, attachmentPath)
+				continue
+			}
 			log.Printf("[handler] rejected attachment outside allowed roots for agent %q: %s", agentName, attachmentPath)
 			failedPaths = append(failedPaths, attachmentPath)
 			continue
@@ -535,6 +651,7 @@ func (h *Handler) sendReplyWithMedia(ctx context.Context, client *ilink.Client, 
 			continue
 		}
 		sentPaths = append(sentPaths, attachmentPath)
+		sentFileNames[baseName] = true
 	}
 
 	reply = rewriteReplyWithAttachmentResults(reply, sentPaths, failedPaths)
