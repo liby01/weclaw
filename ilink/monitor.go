@@ -7,6 +7,8 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -127,10 +129,28 @@ func (m *Monitor) Run(ctx context.Context) error {
 		}
 
 		// Process messages concurrently — don't block the poll loop
+		if len(resp.Msgs) > 0 {
+			log.Printf("[monitor] delivered %d message(s): %s", len(resp.Msgs), summarizeMessages(resp.Msgs))
+		}
 		for _, msg := range resp.Msgs {
 			go m.handler(ctx, m.client, msg)
 		}
 	}
+}
+
+// summarizeMessages renders the shape of a poll response so that messages the
+// handler later discards can still be traced back to what the API delivered.
+func summarizeMessages(msgs []WeixinMessage) string {
+	parts := make([]string, 0, len(msgs))
+	for _, msg := range msgs {
+		types := make([]string, 0, len(msg.ItemList))
+		for _, item := range msg.ItemList {
+			types = append(types, strconv.Itoa(item.Type))
+		}
+		parts = append(parts, fmt.Sprintf("{id=%d type=%d state=%d items=[%s]}",
+			msg.MessageID, msg.MessageType, msg.MessageState, strings.Join(types, ",")))
+	}
+	return strings.Join(parts, " ")
 }
 
 // calcBackoff returns an exponential backoff duration capped at maxBackoff.

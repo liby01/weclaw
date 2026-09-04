@@ -439,11 +439,17 @@ func (h *Handler) parseCommand(text string) ([]string, string) {
 
 // HandleMessage processes a single incoming message.
 func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage) {
-	// Only process user messages that are finished
+	// Only process user messages that are finished. Log the discards: without
+	// this there is no way to tell a message the API never delivered from one
+	// that arrived in an unexpected state.
 	if msg.MessageType != ilink.MessageTypeUser {
+		log.Printf("[handler] ignoring message from %s (message_id=%d, type=%d, state=%d, items=%s): not a user message",
+			msg.FromUserID, msg.MessageID, msg.MessageType, msg.MessageState, describeItemTypes(msg))
 		return
 	}
 	if msg.MessageState != ilink.MessageStateFinish {
+		log.Printf("[handler] ignoring message from %s (message_id=%d, type=%d, state=%d, items=%s): not finished",
+			msg.FromUserID, msg.MessageID, msg.MessageType, msg.MessageState, describeItemTypes(msg))
 		return
 	}
 
@@ -457,6 +463,8 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	if msg.MessageID != 0 {
 		dedupeKey := fmt.Sprintf("%s:%d", botID, msg.MessageID)
 		if _, loaded := h.seenMsgs.LoadOrStore(dedupeKey, time.Now()); loaded {
+			log.Printf("[handler] ignoring duplicate message from %s (message_id=%d, items=%s)",
+				msg.FromUserID, msg.MessageID, describeItemTypes(msg))
 			return
 		}
 		// Clean up old entries periodically (fire-and-forget)
@@ -481,11 +489,13 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	hasMedia := msgHasMedia(msg)
 
 	if text == "" && !hasMedia {
-		log.Printf("[handler] received non-text message from %s, skipping", msg.FromUserID)
+		log.Printf("[handler] skipping message from %s with no usable content (message_id=%d, items=%s)",
+			msg.FromUserID, msg.MessageID, describeItemTypes(msg))
 		return
 	}
 
-	log.Printf("[handler] received from %s (bot=%s): %q (media=%t)", msg.FromUserID, botID, truncate(text, 80), hasMedia)
+	log.Printf("[handler] received from %s (bot=%s, message_id=%d, items=%s): %q (media=%t)",
+		msg.FromUserID, botID, msg.MessageID, describeItemTypes(msg), truncate(text, 80), hasMedia)
 
 	// Store context token for this user
 	h.contextTokens.Store(conversationKey, msg.ContextToken)
@@ -756,6 +766,38 @@ func msgHasMedia(msg ilink.WeixinMessage) bool {
 		}
 	}
 	return false
+}
+
+// describeItemTypes renders a message's item types for diagnostics, so an
+// unexpected or unhandled payload is identifiable from the log alone.
+func describeItemTypes(msg ilink.WeixinMessage) string {
+	if len(msg.ItemList) == 0 {
+		return "[]"
+	}
+	names := make([]string, 0, len(msg.ItemList))
+	for _, item := range msg.ItemList {
+		names = append(names, itemTypeName(item.Type))
+	}
+	return "[" + strings.Join(names, " ") + "]"
+}
+
+func itemTypeName(t int) string {
+	switch t {
+	case ilink.ItemTypeNone:
+		return "none"
+	case ilink.ItemTypeText:
+		return "text"
+	case ilink.ItemTypeImage:
+		return "image"
+	case ilink.ItemTypeVoice:
+		return "voice"
+	case ilink.ItemTypeFile:
+		return "file"
+	case ilink.ItemTypeVideo:
+		return "video"
+	default:
+		return fmt.Sprintf("unknown(%d)", t)
+	}
 }
 
 // sendToDefaultAgent sends the message to the default agent and replies.
