@@ -113,11 +113,20 @@ func (a *CLIAgent) SetConversationCwd(conversationID, cwd string) {
 }
 
 // resolveCwd returns the cwd for a conversation: per-conversation override if set, else global default.
+// Callers must hold a.mu.
 func (a *CLIAgent) resolveCwd(conversationID string) string {
 	if override, ok := a.cwdOverrides[conversationID]; ok {
 		return override
 	}
 	return a.cwd
+}
+
+// ForgetConversation drops all state held for a conversation.
+func (a *CLIAgent) ForgetConversation(conversationID string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.sessions, conversationID)
+	delete(a.cwdOverrides, conversationID)
 }
 
 // Chat sends a message to the CLI agent and returns the response.

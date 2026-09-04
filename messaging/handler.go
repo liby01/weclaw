@@ -16,19 +16,54 @@ import (
 )
 
 // userWorkspaceDir returns a per-user workspace directory under ~/.weclaw/workspaces/<id>.
-// The directory is created lazily on first call for each user.
+// The directory is created lazily on first call for each user. If the userID
+// cannot produce a safe directory name, the shared default workspace is used.
 func userWorkspaceDir(userID string) string {
-	name := userID
-	if idx := strings.Index(userID, "@"); idx > 0 {
-		name = userID[:idx]
-	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		home = os.TempDir()
 	}
+
+	name := sanitizeWorkspaceName(userID)
+	if name == "" {
+		// Unusable userID — fall back to the shared workspace rather than
+		// writing into the workspaces parent directory.
+		dir := filepath.Join(home, ".weclaw", "workspace")
+		os.MkdirAll(dir, 0o755)
+		return dir
+	}
+
 	dir := filepath.Join(home, ".weclaw", "workspaces", name)
 	os.MkdirAll(dir, 0o755)
 	return dir
+}
+
+// sanitizeWorkspaceName derives a filesystem-safe directory name from a userID.
+// It takes the part before "@" and strips characters that could escape the
+// workspaces root. Returns an empty string if nothing usable remains.
+func sanitizeWorkspaceName(userID string) string {
+	// Keep only the local part. An ID starting with "@" has no local part, so
+	// falling through to the domain would make unrelated users share a directory.
+	name := userID
+	if idx := strings.Index(name, "@"); idx >= 0 {
+		name = name[:idx]
+	}
+
+	name = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+			return r
+		case r == '-', r == '_':
+			return r
+		default:
+			return -1
+		}
+	}, name)
+
+	if len(name) > 64 {
+		name = name[:64]
+	}
+	return name
 }
 
 // userIDFromConversationKey extracts the raw userID from a "botID:userID" key.
@@ -74,6 +109,12 @@ type pendingMessage struct {
 	msg             ilink.WeixinMessage // last message (for contextToken etc.)
 	conversationKey string
 	timer           *time.Timer
+
+	// gen distinguishes this buffer from later buffers for the same
+	// conversation. Resetting an AfterFunc timer that has already fired causes
+	// the callback to run a second time, which would otherwise flush whatever
+	// buffer happens to occupy the map at that moment.
+	gen uint64
 }
 
 // Handler processes incoming WeChat messages and dispatches replies.
@@ -91,8 +132,18 @@ type Handler struct {
 	saveDir       string     // directory to save images/files to
 	seenMsgs      sync.Map   // map[int64]time.Time — dedup by message_id
 
+	// userCwd holds working directories explicitly chosen via /cwd, keyed by
+	// conversationKey. These take precedence over the per-user default
+	// workspace and must not be overwritten by routine dispatch.
+	userCwd map[string]string
+
+	// lastActive records when each conversation was last seen, so stale
+	// per-conversation state can be reclaimed.
+	lastActive map[string]time.Time
+
 	pendingMu sync.Mutex
 	pending   map[string]*pendingMessage // conversationKey -> buffered parts
+	pendingGen uint64                    // monotonically increasing buffer generation
 }
 
 // NewHandler creates a new message handler.
@@ -100,6 +151,8 @@ func NewHandler(factory AgentFactory, saveDefault SaveDefaultFunc) *Handler {
 	return &Handler{
 		agents:        make(map[string]agent.Agent),
 		agentWorkDirs: make(map[string]string),
+		userCwd:       make(map[string]string),
+		lastActive:    make(map[string]time.Time),
 		factory:       factory,
 		saveDefault:   saveDefault,
 		pending:       make(map[string]*pendingMessage),
@@ -109,6 +162,68 @@ func NewHandler(factory AgentFactory, saveDefault SaveDefaultFunc) *Handler {
 // SetSaveDir sets the directory for saving images and files.
 func (h *Handler) SetSaveDir(dir string) {
 	h.saveDir = dir
+}
+
+// resolveConversationCwd returns the working directory for a conversation.
+// A directory explicitly chosen via /cwd wins; otherwise the per-user default
+// workspace is used.
+func (h *Handler) resolveConversationCwd(conversationKey string) string {
+	h.mu.RLock()
+	custom, ok := h.userCwd[conversationKey]
+	h.mu.RUnlock()
+	if ok && custom != "" {
+		return custom
+	}
+	return userWorkspaceDir(userIDFromConversationKey(conversationKey))
+}
+
+// touchConversation records activity so stale state can be reclaimed later.
+func (h *Handler) touchConversation(conversationKey string) {
+	h.mu.Lock()
+	if h.lastActive == nil {
+		h.lastActive = make(map[string]time.Time)
+	}
+	h.lastActive[conversationKey] = time.Now()
+	h.mu.Unlock()
+}
+
+// conversationStateTTL bounds how long per-conversation state is retained
+// after the last message from that conversation.
+const conversationStateTTL = 24 * time.Hour
+
+// cleanConversationState drops per-conversation state for conversations that
+// have been idle beyond conversationStateTTL.
+func (h *Handler) cleanConversationState() {
+	cutoff := time.Now().Add(-conversationStateTTL)
+
+	h.mu.Lock()
+	var stale []string
+	for key, seen := range h.lastActive {
+		if seen.Before(cutoff) {
+			stale = append(stale, key)
+		}
+	}
+	for _, key := range stale {
+		delete(h.lastActive, key)
+		delete(h.userCwd, key)
+	}
+	agents := make([]agent.Agent, 0, len(h.agents))
+	for _, ag := range h.agents {
+		agents = append(agents, ag)
+	}
+	h.mu.Unlock()
+
+	if len(stale) == 0 {
+		return
+	}
+
+	for _, key := range stale {
+		h.contextTokens.Delete(key)
+		for _, ag := range agents {
+			ag.ForgetConversation(key)
+		}
+	}
+	log.Printf("[handler] reclaimed state for %d idle conversation(s)", len(stale))
 }
 
 // cleanSeenMsgs removes entries older than 5 minutes from the dedup cache.
@@ -345,8 +460,13 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 			return
 		}
 		// Clean up old entries periodically (fire-and-forget)
-		go h.cleanSeenMsgs()
+		go func() {
+			h.cleanSeenMsgs()
+			h.cleanConversationState()
+		}()
 	}
+
+	h.touchConversation(conversationKey)
 
 	// Extract text from item list (text message or voice transcription)
 	text := extractText(msg)
@@ -408,13 +528,17 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 		}
 		return
 	} else if trimmed == "/new" || trimmed == "/clear" {
+		// Drop anything still buffered so it cannot leak into the fresh session.
+		if dropped := h.takePending(conversationKey); dropped != nil {
+			log.Printf("[handler] discarded buffered parts for %s on /new", conversationKey)
+		}
 		reply := h.resetDefaultSession(ctx, conversationKey)
 		if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
 			log.Printf("[handler] failed to send reply to %s: %v", msg.FromUserID, err)
 		}
 		return
 	} else if strings.HasPrefix(trimmed, "/cwd") {
-		reply := h.handleCwd(trimmed, conversationKey)
+		reply := h.handleCwd(ctx, trimmed, conversationKey)
 		if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
 			log.Printf("[handler] failed to send reply to %s: %v", msg.FromUserID, err)
 		}
@@ -483,8 +607,21 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 		}
 	}()
 
-	// For named agent commands, download media now and dispatch immediately
-	mediaContent := h.extractMediaContent(ctx, msg)
+	// A buffered image the user sent moments before addressing an agent belongs
+	// with this request, so fold it in rather than dispatching it separately.
+	rawMsgs := []ilink.WeixinMessage{msg}
+	if buffered := h.takePending(conversationKey); buffered != nil {
+		log.Printf("[handler] merged %d buffered part(s) into agent command for %s", len(buffered.rawMsgs), conversationKey)
+		rawMsgs = append(buffered.rawMsgs, msg)
+		if buffered.text != "" {
+			message = buffered.text + "\n" + message
+		}
+	}
+
+	var mediaContent []agent.ContentBlock
+	for _, rawMsg := range rawMsgs {
+		mediaContent = append(mediaContent, h.extractMediaContent(ctx, rawMsg)...)
+	}
 
 	if len(knownNames) == 1 {
 		// Single agent
@@ -532,11 +669,13 @@ func (h *Handler) coalesceAndDispatch(ctx context.Context, client *ilink.Client,
 	}
 
 	// Create new pending message
+	h.pendingGen++
 	pm := &pendingMessage{
 		text:            text,
 		client:          client,
 		msg:             msg,
 		conversationKey: conversationKey,
+		gen:             h.pendingGen,
 	}
 	if msgHasMedia(msg) {
 		pm.rawMsgs = append(pm.rawMsgs, msg)
@@ -547,29 +686,55 @@ func (h *Handler) coalesceAndDispatch(ctx context.Context, client *ilink.Client,
 	log.Printf("[handler] new coalesce buffer for %s (text=%t, hasMedia=%t, window=%s)", conversationKey, text != "", msgHasMedia(msg), window)
 
 	// Start timer — when it fires, download media and dispatch the merged message
+	gen := pm.gen
 	pm.timer = time.AfterFunc(window, func() {
 		h.pendingMu.Lock()
 		p := h.pending[conversationKey]
+		// Resetting an already-fired AfterFunc timer schedules the callback
+		// again, so this may be a stale invocation aimed at a buffer that has
+		// already been dispatched. Only flush the buffer this timer owns.
+		if p == nil || p.gen != gen {
+			h.pendingMu.Unlock()
+			return
+		}
 		delete(h.pending, conversationKey)
 		h.pendingMu.Unlock()
 
-		if p == nil {
-			return
-		}
-
-		// Download media from all buffered raw messages (deferred to here)
-		var allMedia []agent.ContentBlock
-		for _, rawMsg := range p.rawMsgs {
-			media := h.extractMediaContent(ctx, rawMsg)
-			allMedia = append(allMedia, media...)
-		}
-
-		log.Printf("[handler] dispatching coalesced message for %s (text=%q, media=%d)", conversationKey, truncate(p.text, 40), len(allMedia))
-		clientID := NewClientID()
-		h.sendToDefaultAgent(ctx, p.client, p.msg, p.conversationKey, p.text, allMedia, clientID)
+		h.dispatchPending(ctx, p)
 	})
 
 	h.pendingMu.Unlock()
+}
+
+// dispatchPending downloads any buffered media and sends the merged message to
+// the default agent.
+func (h *Handler) dispatchPending(ctx context.Context, p *pendingMessage) {
+	var allMedia []agent.ContentBlock
+	for _, rawMsg := range p.rawMsgs {
+		allMedia = append(allMedia, h.extractMediaContent(ctx, rawMsg)...)
+	}
+
+	log.Printf("[handler] dispatching coalesced message for %s (text=%q, media=%d)", p.conversationKey, truncate(p.text, 40), len(allMedia))
+	h.sendToDefaultAgent(ctx, p.client, p.msg, p.conversationKey, p.text, allMedia, NewClientID())
+}
+
+// takePending removes and returns the buffered parts for a conversation,
+// stopping its timer. Returns nil when nothing is buffered.
+func (h *Handler) takePending(conversationKey string) *pendingMessage {
+	h.pendingMu.Lock()
+	defer h.pendingMu.Unlock()
+
+	p := h.pending[conversationKey]
+	if p == nil {
+		return nil
+	}
+	delete(h.pending, conversationKey)
+	if p.timer != nil {
+		p.timer.Stop()
+	}
+	// Generations are globally unique, so a timer that already fired and is
+	// waiting on the mutex will not match any buffer created after this one.
+	return p
 }
 
 // coalescePickWindow returns the appropriate coalesce window duration.
@@ -720,10 +885,10 @@ func (h *Handler) sendReplyWithMedia(ctx context.Context, client *ilink.Client, 
 func (h *Handler) allowedAttachmentRoots(agentName, conversationKey string) []string {
 	roots := []string{defaultAttachmentWorkspace()}
 
-	// Add the per-user workspace directory
-	rawUserID := userIDFromConversationKey(conversationKey)
-	if rawUserID != "" {
-		roots = append(roots, userWorkspaceDir(rawUserID))
+	// The directory the agent is actually working in for this conversation —
+	// either the per-user workspace or one the user selected via /cwd.
+	if conversationKey != "" {
+		roots = append(roots, h.resolveConversationCwd(conversationKey))
 	}
 
 	h.mu.RLock()
@@ -745,10 +910,9 @@ func (h *Handler) chatWithAgent(ctx context.Context, ag agent.Agent, conversatio
 	info := ag.Info()
 	log.Printf("[handler] dispatching to agent (%s) for %s", info, conversationKey)
 
-	// Set per-user workspace cwd before each dispatch
-	rawUserID := userIDFromConversationKey(conversationKey)
-	userCwd := userWorkspaceDir(rawUserID)
-	ag.SetConversationCwd(conversationKey, userCwd)
+	// Point the agent at this conversation's workspace. resolveConversationCwd
+	// preserves a directory the user chose via /cwd.
+	ag.SetConversationCwd(conversationKey, h.resolveConversationCwd(conversationKey))
 
 	start := time.Now()
 	reply, err := ag.Chat(ctx, conversationKey, message)
@@ -793,10 +957,9 @@ func (h *Handler) chatWithAgentMultiModal(ctx context.Context, ag agent.Agent, c
 	info := ag.Info()
 	log.Printf("[handler] dispatching multi-modal (%d blocks) to agent (%s) for %s", len(content), info, conversationKey)
 
-	// Set per-user workspace cwd before each dispatch
-	rawUserID := userIDFromConversationKey(conversationKey)
-	userCwd := userWorkspaceDir(rawUserID)
-	ag.SetConversationCwd(conversationKey, userCwd)
+	// Point the agent at this conversation's workspace. resolveConversationCwd
+	// preserves a directory the user chose via /cwd.
+	ag.SetConversationCwd(conversationKey, h.resolveConversationCwd(conversationKey))
 
 	start := time.Now()
 	reply, err := mm.ChatWithContent(ctx, conversationKey, content)
@@ -994,14 +1157,13 @@ func (h *Handler) resetDefaultSession(ctx context.Context, userID string) string
 	return fmt.Sprintf("已创建新的%s会话", name)
 }
 
-// handleCwd handles the /cwd command. It updates the working directory for the requesting user only.
-func (h *Handler) handleCwd(trimmed, conversationKey string) string {
+// handleCwd handles the /cwd command. It updates the working directory for the
+// requesting user only, and recreates their agent sessions so the new directory
+// takes effect immediately (ACP fixes a session's cwd at creation time).
+func (h *Handler) handleCwd(ctx context.Context, trimmed, conversationKey string) string {
 	arg := strings.TrimSpace(strings.TrimPrefix(trimmed, "/cwd"))
 	if arg == "" {
-		// No path provided — show current cwd for this user
-		rawUserID := userIDFromConversationKey(conversationKey)
-		cwd := userWorkspaceDir(rawUserID)
-		return fmt.Sprintf("cwd: %s", cwd)
+		return fmt.Sprintf("cwd: %s", h.resolveConversationCwd(conversationKey))
 	}
 
 	// Expand ~ to home directory
@@ -1032,20 +1194,38 @@ func (h *Handler) handleCwd(trimmed, conversationKey string) string {
 		return fmt.Sprintf("Not a directory: %s", absPath)
 	}
 
-	// Update per-conversation cwd on all running agents (scoped to this user)
-	h.mu.RLock()
+	// Record the choice so routine dispatch stops falling back to the default
+	// per-user workspace.
+	h.mu.Lock()
+	if h.userCwd == nil {
+		h.userCwd = make(map[string]string)
+	}
+	h.userCwd[conversationKey] = absPath
 	agents := make(map[string]agent.Agent, len(h.agents))
 	for name, ag := range h.agents {
 		agents[name] = ag
 	}
-	h.mu.RUnlock()
+	h.mu.Unlock()
 
 	for name, ag := range agents {
 		ag.SetConversationCwd(conversationKey, absPath)
 		log.Printf("[handler] updated per-user cwd for agent %s, conversation %s: %s", name, conversationKey, absPath)
 	}
 
-	return fmt.Sprintf("cwd: %s", absPath)
+	// An ACP session's cwd is fixed when the session is created, so an existing
+	// session would keep using the old directory. Recreate it.
+	var resetFailures []string
+	for name, ag := range agents {
+		if _, err := ag.ResetSession(ctx, conversationKey); err != nil {
+			log.Printf("[handler] failed to recreate session for agent %s after /cwd: %v", name, err)
+			resetFailures = append(resetFailures, name)
+		}
+	}
+
+	if len(resetFailures) > 0 {
+		return fmt.Sprintf("cwd: %s\n会话重建失败(%s)，请手动发送 /new", absPath, strings.Join(resetFailures, ", "))
+	}
+	return fmt.Sprintf("cwd: %s\n已重建会话，新目录立即生效", absPath)
 }
 
 // buildStatus returns a short status string showing the current default agent.

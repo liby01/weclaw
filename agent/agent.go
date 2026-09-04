@@ -105,6 +105,10 @@ type Agent interface {
 	// When set, this cwd is used instead of the global default for the given
 	// conversationID. This enables per-user workspace isolation.
 	SetConversationCwd(conversationID, cwd string)
+
+	// ForgetConversation drops all state held for a conversation so that
+	// long-running daemons can reclaim memory from idle users.
+	ForgetConversation(conversationID string)
 }
 
 // MultiModalAgent extends Agent with support for multi-modal content (images, etc.).
