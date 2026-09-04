@@ -15,6 +15,30 @@ import (
 	"github.com/fastclaw-ai/weclaw/ilink"
 )
 
+// userWorkspaceDir returns a per-user workspace directory under ~/.weclaw/workspaces/<id>.
+// The directory is created lazily on first call for each user.
+func userWorkspaceDir(userID string) string {
+	name := userID
+	if idx := strings.Index(userID, "@"); idx > 0 {
+		name = userID[:idx]
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		home = os.TempDir()
+	}
+	dir := filepath.Join(home, ".weclaw", "workspaces", name)
+	os.MkdirAll(dir, 0o755)
+	return dir
+}
+
+// userIDFromConversationKey extracts the raw userID from a "botID:userID" key.
+func userIDFromConversationKey(key string) string {
+	if idx := strings.Index(key, ":"); idx >= 0 {
+		return key[idx+1:]
+	}
+	return key
+}
+
 // AgentFactory creates an agent by config name. Returns nil if the name is unknown.
 type AgentFactory func(ctx context.Context, name string) agent.Agent
 
@@ -390,7 +414,7 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 		}
 		return
 	} else if strings.HasPrefix(trimmed, "/cwd") {
-		reply := h.handleCwd(trimmed)
+		reply := h.handleCwd(trimmed, conversationKey)
 		if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
 			log.Printf("[handler] failed to send reply to %s: %v", msg.FromUserID, err)
 		}
@@ -594,7 +618,7 @@ func (h *Handler) sendToDefaultAgent(ctx context.Context, client *ilink.Client, 
 		reply = "[echo] " + text
 	}
 
-	h.sendReplyWithMedia(ctx, client, msg, defaultName, reply, clientID)
+	h.sendReplyWithMedia(ctx, client, msg, defaultName, conversationKey, reply, clientID)
 }
 
 // sendToNamedAgent sends the message to a specific agent and replies.
@@ -611,7 +635,7 @@ func (h *Handler) sendToNamedAgent(ctx context.Context, client *ilink.Client, ms
 	if err != nil {
 		reply = fmt.Sprintf("Error: %v", err)
 	}
-	h.sendReplyWithMedia(ctx, client, msg, name, reply, clientID)
+	h.sendReplyWithMedia(ctx, client, msg, name, conversationKey, reply, clientID)
 }
 
 // broadcastToAgents sends the message to multiple agents in parallel.
@@ -645,14 +669,14 @@ func (h *Handler) broadcastToAgents(ctx context.Context, client *ilink.Client, m
 		r := <-ch
 		reply := fmt.Sprintf("[%s] %s", r.name, r.reply)
 		clientID := NewClientID()
-		h.sendReplyWithMedia(ctx, client, msg, r.name, reply, clientID)
+		h.sendReplyWithMedia(ctx, client, msg, r.name, conversationKey, reply, clientID)
 	}
 }
 
 // sendReplyWithMedia sends a text reply and any extracted image URLs.
-func (h *Handler) sendReplyWithMedia(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, agentName, reply, clientID string) {
+func (h *Handler) sendReplyWithMedia(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, agentName, conversationKey, reply, clientID string) {
 	imageURLs := ExtractImageURLs(reply)
-	allowedRoots := h.allowedAttachmentRoots(agentName)
+	allowedRoots := h.allowedAttachmentRoots(agentName, conversationKey)
 	attachmentPaths := extractReplyAttachmentPaths(reply, allowedRoots)
 
 	var sentPaths []string
@@ -693,8 +717,14 @@ func (h *Handler) sendReplyWithMedia(ctx context.Context, client *ilink.Client, 
 	}
 }
 
-func (h *Handler) allowedAttachmentRoots(agentName string) []string {
+func (h *Handler) allowedAttachmentRoots(agentName, conversationKey string) []string {
 	roots := []string{defaultAttachmentWorkspace()}
+
+	// Add the per-user workspace directory
+	rawUserID := userIDFromConversationKey(conversationKey)
+	if rawUserID != "" {
+		roots = append(roots, userWorkspaceDir(rawUserID))
+	}
 
 	h.mu.RLock()
 	agentDir := h.agentWorkDirs[agentName]
@@ -710,12 +740,18 @@ func (h *Handler) allowedAttachmentRoots(agentName string) []string {
 }
 
 // chatWithAgent sends a message to an agent and returns the reply, with logging.
-func (h *Handler) chatWithAgent(ctx context.Context, ag agent.Agent, userID, message string) (string, error) {
+// It also ensures the per-user workspace directory is set before dispatching.
+func (h *Handler) chatWithAgent(ctx context.Context, ag agent.Agent, conversationKey, message string) (string, error) {
 	info := ag.Info()
-	log.Printf("[handler] dispatching to agent (%s) for %s", info, userID)
+	log.Printf("[handler] dispatching to agent (%s) for %s", info, conversationKey)
+
+	// Set per-user workspace cwd before each dispatch
+	rawUserID := userIDFromConversationKey(conversationKey)
+	userCwd := userWorkspaceDir(rawUserID)
+	ag.SetConversationCwd(conversationKey, userCwd)
 
 	start := time.Now()
-	reply, err := ag.Chat(ctx, userID, message)
+	reply, err := ag.Chat(ctx, conversationKey, message)
 	elapsed := time.Since(start)
 
 	if err != nil {
@@ -730,9 +766,9 @@ func (h *Handler) chatWithAgent(ctx context.Context, ag agent.Agent, userID, mes
 // chatWithAgentMultiModal sends text and optional media to an agent.
 // If the agent supports MultiModalAgent and there is media content, uses ChatWithContent.
 // Otherwise falls back to text-only Chat.
-func (h *Handler) chatWithAgentMultiModal(ctx context.Context, ag agent.Agent, userID, text string, media []agent.ContentBlock) (string, error) {
+func (h *Handler) chatWithAgentMultiModal(ctx context.Context, ag agent.Agent, conversationKey, text string, media []agent.ContentBlock) (string, error) {
 	if len(media) == 0 {
-		return h.chatWithAgent(ctx, ag, userID, text)
+		return h.chatWithAgent(ctx, ag, conversationKey, text)
 	}
 
 	mm, ok := ag.(agent.MultiModalAgent)
@@ -744,7 +780,7 @@ func (h *Handler) chatWithAgentMultiModal(ctx context.Context, ag agent.Agent, u
 		} else {
 			text = desc
 		}
-		return h.chatWithAgent(ctx, ag, userID, text)
+		return h.chatWithAgent(ctx, ag, conversationKey, text)
 	}
 
 	// Build content blocks: text first, then media
@@ -755,10 +791,15 @@ func (h *Handler) chatWithAgentMultiModal(ctx context.Context, ag agent.Agent, u
 	content = append(content, media...)
 
 	info := ag.Info()
-	log.Printf("[handler] dispatching multi-modal (%d blocks) to agent (%s) for %s", len(content), info, userID)
+	log.Printf("[handler] dispatching multi-modal (%d blocks) to agent (%s) for %s", len(content), info, conversationKey)
+
+	// Set per-user workspace cwd before each dispatch
+	rawUserID := userIDFromConversationKey(conversationKey)
+	userCwd := userWorkspaceDir(rawUserID)
+	ag.SetConversationCwd(conversationKey, userCwd)
 
 	start := time.Now()
-	reply, err := mm.ChatWithContent(ctx, userID, content)
+	reply, err := mm.ChatWithContent(ctx, conversationKey, content)
 	elapsed := time.Since(start)
 
 	if err != nil {
@@ -953,17 +994,14 @@ func (h *Handler) resetDefaultSession(ctx context.Context, userID string) string
 	return fmt.Sprintf("已创建新的%s会话", name)
 }
 
-// handleCwd handles the /cwd command. It updates the working directory for all running agents.
-func (h *Handler) handleCwd(trimmed string) string {
+// handleCwd handles the /cwd command. It updates the working directory for the requesting user only.
+func (h *Handler) handleCwd(trimmed, conversationKey string) string {
 	arg := strings.TrimSpace(strings.TrimPrefix(trimmed, "/cwd"))
 	if arg == "" {
-		// No path provided — show current cwd of default agent
-		ag := h.getDefaultAgent()
-		if ag == nil {
-			return "No agent running."
-		}
-		info := ag.Info()
-		return fmt.Sprintf("cwd: (check agent config)\nagent: %s", info.Name)
+		// No path provided — show current cwd for this user
+		rawUserID := userIDFromConversationKey(conversationKey)
+		cwd := userWorkspaceDir(rawUserID)
+		return fmt.Sprintf("cwd: %s", cwd)
 	}
 
 	// Expand ~ to home directory
@@ -994,7 +1032,7 @@ func (h *Handler) handleCwd(trimmed string) string {
 		return fmt.Sprintf("Not a directory: %s", absPath)
 	}
 
-	// Update cwd on all running agents
+	// Update per-conversation cwd on all running agents (scoped to this user)
 	h.mu.RLock()
 	agents := make(map[string]agent.Agent, len(h.agents))
 	for name, ag := range h.agents {
@@ -1003,15 +1041,9 @@ func (h *Handler) handleCwd(trimmed string) string {
 	h.mu.RUnlock()
 
 	for name, ag := range agents {
-		ag.SetCwd(absPath)
-		log.Printf("[handler] updated cwd for agent %s: %s", name, absPath)
+		ag.SetConversationCwd(conversationKey, absPath)
+		log.Printf("[handler] updated per-user cwd for agent %s, conversation %s: %s", name, conversationKey, absPath)
 	}
-
-	h.mu.Lock()
-	for name := range agents {
-		h.agentWorkDirs[name] = absPath
-	}
-	h.mu.Unlock()
 
 	return fmt.Sprintf("cwd: %s", absPath)
 }
