@@ -185,6 +185,8 @@ var agentAliases = map[string]string{
 	"cs":  "cursor",
 	"km":  "kimi",
 	"gm":  "gemini",
+	"ag":  "antigravity",
+	"agy": "antigravity",
 	"ocd": "opencode",
 	"pi":  "pi",
 	"cp":  "copilot",
@@ -899,7 +901,7 @@ func buildHelpText() string {
 /info - Show current agent info
 /help - Show this help message
 
-Aliases: /cc(claude) /cx(codex) /cs(cursor) /km(kimi) /gm(gemini) /oc(openclaw) /ocd(opencode) /pi(pi) /cp(copilot) /dr(droid) /if(iflow) /kr(kiro) /qw(qwen)`
+Aliases: /cc(claude) /cx(codex) /cs(cursor) /km(kimi) /gm(gemini) /ag(antigravity) /oc(openclaw) /ocd(opencode) /pi(pi) /cp(copilot) /dr(droid) /if(iflow) /kr(kiro) /qw(qwen)`
 }
 
 func extractText(msg ilink.WeixinMessage) string {

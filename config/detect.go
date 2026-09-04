@@ -39,6 +39,8 @@ var agentCandidates = []agentCandidate{
 	{Name: "cursor", Binary: "agent", Args: []string{"acp"}, Type: "acp", Model: ""},
 	{Name: "kimi", Binary: "kimi", Args: []string{"acp"}, Type: "acp", Model: ""},
 	{Name: "gemini", Binary: "gemini", Args: []string{"--acp"}, Type: "acp", Model: ""},
+	// antigravity (agy): ACP not yet supported upstream (issue #31), use CLI mode
+	{Name: "antigravity", Binary: "agy", Type: "cli", Model: ""},
 	{Name: "opencode", Binary: "opencode", Args: []string{"acp"}, Type: "acp", Model: ""},
 	{Name: "openclaw", Binary: "openclaw", Type: "acp", Model: "openclaw:main"}, // args built dynamically
 	{Name: "pi", Binary: "pi-acp", Type: "acp", Model: ""},
@@ -52,7 +54,7 @@ var agentCandidates = []agentCandidate{
 // defaultOrder defines the priority for choosing the default agent.
 // Lower index = higher priority.
 var defaultOrder = []string{
-	"claude", "codex", "cursor", "kimi", "gemini", "opencode", "openclaw",
+	"claude", "codex", "cursor", "kimi", "gemini", "antigravity", "opencode", "openclaw",
 	"pi", "copilot", "droid", "iflow", "kiro", "qwen",
 }
 

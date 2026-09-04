@@ -343,3 +343,108 @@ AllowedRoots []string `json:"allowed_roots,omitempty"`
 - CLI Agent 从"图片降级为文字"升级为"图片保存为临时文件供 agent 读取"
 - HTTP Agent 不受影响（仍降级为文字描述）
 - 需要 CLI agent 配置 `--dangerously-skip-permissions` 以免读取图片时弹权限确认
+
+---
+
+## 2026-06-23: 支持 Antigravity CLI (agy) 作为 AI Agent
+
+**背景：** Google 于 2026 年 5 月发布 Antigravity CLI（`agy`），替代已于 6 月 18 日停服的 Gemini CLI。Antigravity CLI 是 Go 编写的终端 AI 编程助手，支持多步推理、多文件编辑和工具调用。
+
+**集成方式：** CLI 模式（`agy -p`）。Antigravity CLI 目前不支持 ACP 协议（[上游 issue #31](https://github.com/google-antigravity/antigravity-cli/issues/31)），因此通过非交互 print 模式集成。
+
+### 涉及文件
+
+#### 1. `config/detect.go` — 添加自动检测
+
+在 `agentCandidates` 中新增 Antigravity 候选项（排在 gemini 之后）：
+
+```go
+{Name: "antigravity", Binary: "agy", Type: "cli", Model: ""}
+```
+
+在 `defaultOrder` 中添加 `"antigravity"`，优先级在 gemini 之后、opencode 之前。
+
+WeClaw 启动时，如果检测到 `agy` 二进制，自动注册为 `antigravity` agent（CLI 模式）。
+
+#### 2. `agent/cli_agent.go` — 新增 `chatAntigravity` 方法
+
+**修改 `Chat` 方法路由：**
+
+```go
+// 改动前
+switch a.name {
+case "codex":
+    return a.chatCodex(ctx, message)
+default:
+    return a.chatClaude(ctx, conversationID, message)
+}
+
+// 改动后
+switch a.name {
+case "codex":
+    return a.chatCodex(ctx, message)
+case "antigravity":
+    return a.chatAntigravity(ctx, conversationID, message)
+default:
+    return a.chatClaude(ctx, conversationID, message)
+}
+```
+
+**新增 `chatAntigravity` 方法：**
+
+| 参数 | 说明 |
+|------|------|
+| `-p` | 非交互 print 模式 |
+| `--dangerously-skip-permissions` | 自动授权所有工具调用（微信场景无法交互确认） |
+| `--continue` | 恢复最近会话（仅后续消息使用） |
+| `--model` | 可选，传递配置中的 model 字段 |
+
+**多轮对话机制：**
+
+1. 首次消息：`agy -p "消息" --dangerously-skip-permissions` → 新建对话
+2. 后续消息：`agy -p "消息" --dangerously-skip-permissions --continue` → 恢复最近对话
+3. session map 中标记 `"agy-active"` 作为占位符（agy 不暴露 conversation ID）
+
+**已知限制：**
+
+- `agy -p` 不输出 conversation ID（[上游 issue #7](https://github.com/google-antigravity/antigravity-cli/issues/7)）
+- `--continue` 恢复全局最近会话，多用户并发可能串话
+- 对个人微信桥接场景（单用户）不影响使用
+
+#### 3. `messaging/handler.go` — 注册别名
+
+在 `agentAliases` 中新增：
+
+```go
+"ag":  "antigravity",
+"agy": "antigravity",
+```
+
+帮助文本同步更新，添加 `/ag(antigravity)` 别名说明。
+
+#### 4. 文档更新
+
+| 文件 | 改动 |
+|------|------|
+| `README.md` | 项目描述、Agent 模式表、别名表、权限配置表添加 Antigravity |
+| `README_CN.md` | 同步英文 README 的所有改动 |
+| `docs/agent-config.md` | 新增完整的「Antigravity (agy) 配置」章节 |
+| `CLAUDE.md` | 更新 CLI agent 路由说明和自动检测优先级 |
+
+### 微信命令
+
+| 命令 | 说明 |
+|------|------|
+| `/antigravity 你好` | 发送消息给 Antigravity |
+| `/agy 你好` | 别名（与 CLI 命令名一致） |
+| `/ag 你好` | 短别名 |
+| `/antigravity` | 切换默认 Agent 为 Antigravity |
+
+### 后续升级路径
+
+当 Google 在 Antigravity CLI 中实现 ACP 协议（`agy --acp`）后，可在 `detect.go` 中添加 ACP 候选项并将其排在 CLI 候选项之前，实现自动升级：
+
+```go
+{Name: "antigravity", Binary: "agy", Args: []string{"--acp"}, Type: "acp", Model: ""},
+{Name: "antigravity", Binary: "agy", Type: "cli", Model: ""},
+```

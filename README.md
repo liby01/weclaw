@@ -2,7 +2,7 @@
 
 [中文文档](README_CN.md)
 
-WeChat AI Agent Bridge — connect WeChat to AI agents (Claude, Codex, Gemini, Kimi, etc.).
+WeChat AI Agent Bridge — connect WeChat to AI agents (Claude, Codex, Antigravity, Gemini, Kimi, etc.).
 
 > This project is inspired by [@tencent-weixin/openclaw-weixin](https://npmx.dev/package/@tencent-weixin/openclaw-weixin). For personal learning only, not for commercial use.
 
@@ -22,7 +22,7 @@ weclaw start
 
 That's it. On first start, WeClaw will:
 1. Show a QR code — scan with WeChat to login
-2. Auto-detect installed AI agents (Claude, Codex, Gemini, etc.)
+2. Auto-detect installed AI agents (Claude, Codex, Antigravity, Gemini, etc.)
 3. Save config to `~/.weclaw/config.json`
 4. Start receiving and replying to WeChat messages
 
@@ -49,7 +49,7 @@ docker run -it -v ~/.weclaw:/root/.weclaw ghcr.io/fastclaw-ai/weclaw start
 | Mode | How it works | Examples |
 |------|-------------|----------|
 | ACP  | Long-running subprocess, JSON-RPC over stdio. Fastest — reuses process and sessions. | Claude, Codex, Kimi, Gemini, Cursor, OpenCode, OpenClaw |
-| CLI  | Spawns a new process per message. Supports session resume via `--resume`. | Claude (`claude -p`), Codex (`codex exec`) |
+| CLI  | Spawns a new process per message. Supports session resume via `--resume`/`--continue`. | Claude (`claude -p`), Codex (`codex exec`), Antigravity (`agy -p`) |
 | HTTP | OpenAI-compatible chat completions API. | OpenClaw (HTTP fallback) |
 
 Auto-detection picks ACP over CLI when both are available.
@@ -78,6 +78,7 @@ Send these as WeChat messages:
 | `/cs` | cursor |
 | `/km` | kimi |
 | `/gm` | gemini |
+| `/ag`, `/agy` | antigravity |
 | `/ocd` | opencode |
 | `/oc` | openclaw |
 
@@ -213,6 +214,7 @@ By default, some agents require interactive permission approval which doesn't wo
 |-------|------|-------------|
 | Claude (CLI) | `--dangerously-skip-permissions` | Skip all tool permission prompts |
 | Codex (CLI) | `--skip-git-repo-check` | Allow running outside git repos |
+| Antigravity (CLI) | `--dangerously-skip-permissions` | Auto-approve all tool requests (added automatically) |
 
 Example:
 

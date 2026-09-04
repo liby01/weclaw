@@ -268,3 +268,71 @@ weclaw 会自动在所有 agent 的 system prompt 后追加文件发送指令。
 ```
 
 微信中用 `@claude 你好` 或 `@codex 你好` 指定 agent，`@claude @codex 你好` 同时发给两个 agent。
+
+## Antigravity (agy) 配置
+
+Antigravity CLI 是 Google 发布的终端 AI 编程助手（替代已停服的 Gemini CLI），使用 `agy` 命令。
+
+> **注意：** Antigravity CLI 目前不支持 ACP 协议（[上游 issue #31](https://github.com/google-antigravity/antigravity-cli/issues/31)），WeClaw 通过 CLI 模式（`agy -p`）集成。
+
+### 安装 Antigravity CLI
+
+```bash
+# macOS / Linux
+curl -fsSL https://antigravity.google/cli/install.sh | bash
+
+# Windows PowerShell
+irm https://antigravity.google/cli/install.ps1 | iex
+```
+
+确认安装：
+
+```bash
+agy --help
+```
+
+### 自动检测
+
+WeClaw 启动时会自动检测 `agy` 二进制并注册为 `antigravity` agent（CLI 模式）。`--dangerously-skip-permissions` 参数会自动添加以确保非交互运行。
+
+### 手动配置
+
+```json
+{
+  "default_agent": "antigravity",
+  "agents": {
+    "antigravity": {
+      "type": "cli",
+      "command": "agy",
+      "model": "",
+      "cwd": "/home/user/workspace",
+      "aliases": ["ag", "agy"]
+    }
+  }
+}
+```
+
+### 工作方式
+
+```
+用户消息 → handler → agy -p "消息" --dangerously-skip-permissions → 捕获响应
+后续消息 → handler → agy -p "消息" --dangerously-skip-permissions --continue → 恢复最近会话
+```
+
+首次消息启动新对话，后续消息通过 `--continue` 恢复最近的会话上下文。
+
+### 已知限制
+
+- `agy -p` 不会输出 conversation ID（[上游 issue #7](https://github.com/google-antigravity/antigravity-cli/issues/7)），多轮对话通过 `--continue`（恢复最近会话）实现
+- `--continue` 是全局的（恢复机器上最近一次会话），多个用户同时发消息可能串话
+- 对于个人微信桥接场景（通常单用户），这不是问题
+- 如果 Google 后续发布 ACP 支持，WeClaw 可升级为 ACP 模式以获得精确的会话隔离
+
+### 微信命令
+
+| 命令 | 说明 |
+|------|------|
+| `/antigravity 你好` | 发送消息给 Antigravity |
+| `/agy 你好` | 别名（与 CLI 命令名一致） |
+| `/ag 你好` | 短别名 |
+| `/antigravity` | 切换默认 Agent 为 Antigravity |

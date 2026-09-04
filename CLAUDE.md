@@ -31,14 +31,14 @@ WeClaw is a WeChat-to-AI bridge: receives WeChat messages via iLink long-poll, r
 Three agent modes, all implementing the `Agent` interface:
 
 - **ACP** (`acp_agent.go`) — Long-running subprocess via JSON-RPC stdio. Supports `MultiModalAgent` (images). Preferred mode.
-- **CLI** (`cli_agent.go`) — Spawns new process per message, parses `--output-format stream-json`. Supports `MultiModalAgent` via temp files (images saved to disk, referenced in prompt for CLI to read). Uses `--resume` for session continuity.
+- **CLI** (`cli_agent.go`) — Spawns new process per message. Agent-specific dispatch: `chatClaude` (stream-json + `--resume`), `chatCodex` (`codex exec`), `chatAntigravity` (`agy -p` + `--continue`). Supports `MultiModalAgent` via temp files (images saved to disk, referenced in prompt for CLI to read).
 - **HTTP** (`http_agent.go`) — OpenAI-compatible Chat Completions API. Text-only.
 
 `MultiModalAgent` interface extends `Agent` with `ChatWithContent()` for image support. ACP passes images as base64 via protocol; CLI saves images to temp files and references paths in prompt. HTTP agents auto-degrade images to `[用户发送了一张图片]` text via `describeMediaContent()` in handler.go.
 
 ### Agent Detection (config/detect.go)
 
-Auto-discovers installed agents via `exec.LookPath`, with login shell fallback (`bash -lic`/`zsh -lic`) to find binaries managed by nvm/mise. Priority: Claude > Codex > Cursor > Kimi > Gemini > others. ACP preferred over CLI when both available.
+Auto-discovers installed agents via `exec.LookPath`, with login shell fallback (`bash -lic`/`zsh -lic`) to find binaries managed by nvm/mise. Priority: Claude > Codex > Cursor > Kimi > Gemini > Antigravity > others. ACP preferred over CLI when both available. Antigravity (`agy`) is CLI-only — upstream does not yet support ACP (issue #31).
 
 ### Message Handler (messaging/handler.go)
 

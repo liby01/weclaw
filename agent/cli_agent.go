@@ -108,6 +108,8 @@ func (a *CLIAgent) Chat(ctx context.Context, conversationID string, message stri
 	switch a.name {
 	case "codex":
 		return a.chatCodex(ctx, message)
+	case "antigravity":
+		return a.chatAntigravity(ctx, conversationID, message)
 	default:
 		return a.chatClaude(ctx, conversationID, message)
 	}
@@ -342,5 +344,71 @@ func (a *CLIAgent) chatCodex(ctx context.Context, message string) (string, error
 	if result == "" {
 		return "", fmt.Errorf("codex returned empty response")
 	}
+	return result, nil
+}
+
+// chatAntigravity handles Antigravity CLI (agy) invocation using "agy -p".
+// Multi-turn is supported via --continue (resumes most recent conversation).
+// Note: agy -p does not emit conversation IDs (upstream issue #7), so
+// --continue uses the global most-recent session — fine for single-user
+// bridges but not safe for concurrent multi-user scenarios.
+func (a *CLIAgent) chatAntigravity(ctx context.Context, conversationID string, message string) (string, error) {
+	args := []string{"-p", message, "--dangerously-skip-permissions"}
+
+	if a.model != "" {
+		args = append(args, "--model", a.model)
+	}
+
+	a.mu.Lock()
+	_, hasSession := a.sessions[conversationID]
+	a.mu.Unlock()
+
+	if hasSession {
+		args = append(args, "--continue")
+		log.Printf("[cli] continuing antigravity conversation (command=%s, conversation=%s)", a.command, conversationID)
+	} else {
+		log.Printf("[cli] starting new antigravity conversation (command=%s, conversation=%s)", a.command, conversationID)
+	}
+
+	args = append(args, a.args...)
+
+	cmd := exec.CommandContext(ctx, a.command, args...)
+	if a.cwd != "" {
+		cmd.Dir = a.cwd
+	}
+	if len(a.env) > 0 {
+		cmdEnv, err := mergeEnv(os.Environ(), a.env)
+		if err != nil {
+			return "", fmt.Errorf("build %s env: %w", a.name, err)
+		}
+		cmd.Env = cmdEnv
+	}
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+
+	log.Printf("[cli] running agy -p (command=%s, conversation=%s)", a.command, conversationID)
+	out, err := cmd.Output()
+	if err != nil {
+		errMsg := strings.TrimSpace(stderr.String())
+		if errMsg != "" {
+			return "", fmt.Errorf("antigravity error: %w, stderr: %s", err, errMsg)
+		}
+		return "", fmt.Errorf("antigravity error: %w", err)
+	}
+
+	result := strings.TrimSpace(string(out))
+	if result == "" {
+		return "", fmt.Errorf("antigravity returned empty response")
+	}
+
+	// Mark this conversation as having an active session so subsequent
+	// calls use --continue. The value is a placeholder since agy doesn't
+	// expose conversation IDs in print mode.
+	if !hasSession {
+		a.mu.Lock()
+		a.sessions[conversationID] = "agy-active"
+		a.mu.Unlock()
+	}
+
 	return result, nil
 }
