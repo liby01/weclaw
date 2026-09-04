@@ -96,20 +96,7 @@ nano ~/.weclaw/config.json
     "claude": {
       "type": "acp",
       "command": "/home/claude/.npm-global/bin/claude-agent-acp",
-      "model": "mimo-v2.5[1M]",
-      "args": ["--dangerously-skip-permissions"],
-      "system_prompt": "当用户要求发送文件时，把绝对路径单独写在一行，不要用反引号包裹（不要放在代码块里），系统会自动发送给用户。不要教用户用SCP等方式下载。",
-      "env": {
-        "ANTHROPIC_AUTH_TOKEN": "tp-cpvdi5da5r5cbmgn0nup4eylehjc8jrprun640wzwnndbbdh",
-        "ANTHROPIC_BASE_URL": "https://token-plan-cn.xiaomimimo.com/anthropic",
-        "ANTHROPIC_DEFAULT_HAIKU_MODEL": "mimo-v2.5[1M]",
-        "ANTHROPIC_DEFAULT_OPUS_MODEL": "mimo-v2.5[1M]",
-        "ANTHROPIC_DEFAULT_SONNET_MODEL": "mimo-v2.5[1M]",
-        "ANTHROPIC_MODEL": "mimo-v2.5[1M]",
-        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-        "DISABLE_AUTOUPDATER": "1",
-        "CLAUDE_CODE_EFFORT_LEVEL": "max"
-      }
+      "model": "sonnet"
     }
   }
 }

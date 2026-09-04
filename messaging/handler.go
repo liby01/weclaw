@@ -29,11 +29,16 @@ type AgentMeta struct {
 	Model   string
 }
 
-// coalesceWindow is the time to wait for additional message parts (e.g., image
-// following text) from the same user before dispatching to the agent.
+// coalesceWindow is the default time to wait for additional message parts.
 // Only needs to cover the gap between WeChat protocol messages (~100-200ms);
 // media downloads are deferred to dispatch time.
 const coalesceWindow = 500 * time.Millisecond
+
+// coalesceWindowMediaOnly is the window used when the buffer contains only
+// media (images/files) without any text. Users commonly send a photo first
+// and then type a follow-up question, so a longer window avoids dispatching
+// the image alone before the text arrives.
+const coalesceWindowMediaOnly = 3 * time.Second
 
 // pendingMessage holds buffered message parts waiting for the coalesce window.
 // Raw messages are stored so that expensive media downloads happen only once
@@ -471,6 +476,11 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 // WeChat sends text and image as separate protocol messages. Raw messages are
 // buffered and media is downloaded only at dispatch time, keeping the coalesce
 // window short (~500ms) regardless of CDN download latency.
+//
+// Adaptive window: if the buffer contains only media without text, the window
+// extends to coalesceWindowMediaOnly (3s) to allow the user time to type a
+// follow-up question. Once text arrives, the window shortens to coalesceWindow
+// (500ms) since the message is likely complete.
 func (h *Handler) coalesceAndDispatch(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, conversationKey, text string) {
 	h.pendingMu.Lock()
 	p, exists := h.pending[conversationKey]
@@ -488,8 +498,11 @@ func (h *Handler) coalesceAndDispatch(ctx context.Context, client *ilink.Client,
 		}
 		p.msg = msg
 		p.client = client
-		log.Printf("[handler] coalesced message part for %s (text=%t, hasMedia=%t)", conversationKey, text != "", msgHasMedia(msg))
-		p.timer.Reset(coalesceWindow)
+
+		// Pick window based on merged state
+		window := coalescePickWindow(p.text, p.rawMsgs)
+		log.Printf("[handler] coalesced message part for %s (text=%t, hasMedia=%t, window=%s)", conversationKey, text != "", msgHasMedia(msg), window)
+		p.timer.Reset(window)
 		h.pendingMu.Unlock()
 		return
 	}
@@ -506,8 +519,11 @@ func (h *Handler) coalesceAndDispatch(ctx context.Context, client *ilink.Client,
 	}
 	h.pending[conversationKey] = pm
 
+	window := coalescePickWindow(pm.text, pm.rawMsgs)
+	log.Printf("[handler] new coalesce buffer for %s (text=%t, hasMedia=%t, window=%s)", conversationKey, text != "", msgHasMedia(msg), window)
+
 	// Start timer — when it fires, download media and dispatch the merged message
-	pm.timer = time.AfterFunc(coalesceWindow, func() {
+	pm.timer = time.AfterFunc(window, func() {
 		h.pendingMu.Lock()
 		p := h.pending[conversationKey]
 		delete(h.pending, conversationKey)
@@ -530,6 +546,16 @@ func (h *Handler) coalesceAndDispatch(ctx context.Context, client *ilink.Client,
 	})
 
 	h.pendingMu.Unlock()
+}
+
+// coalescePickWindow returns the appropriate coalesce window duration.
+// Media-only (no text yet) → longer window to wait for follow-up text.
+// Has text (with or without media) → short window, message is likely complete.
+func coalescePickWindow(text string, rawMsgs []ilink.WeixinMessage) time.Duration {
+	if text == "" && len(rawMsgs) > 0 {
+		return coalesceWindowMediaOnly
+	}
+	return coalesceWindow
 }
 
 // msgHasMedia checks if a message contains media items without downloading them.
