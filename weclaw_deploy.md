@@ -92,6 +92,8 @@ nano ~/.weclaw/config.json
 ```json
 {
   "default_agent": "claude",
+  "per_user_agent": true,
+  "max_user_agents": 3,
   "agents": {
     "claude": {
       "type": "acp",

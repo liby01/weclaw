@@ -98,17 +98,8 @@ type Agent interface {
 	// Info returns metadata about this agent.
 	Info() AgentInfo
 
-	// SetCwd changes the global default working directory for subsequent operations.
+	// SetCwd changes the working directory for subsequent operations.
 	SetCwd(cwd string)
-
-	// SetConversationCwd sets a per-conversation working directory override.
-	// When set, this cwd is used instead of the global default for the given
-	// conversationID. This enables per-user workspace isolation.
-	SetConversationCwd(conversationID, cwd string)
-
-	// ForgetConversation drops all state held for a conversation so that
-	// long-running daemons can reclaim memory from idle users.
-	ForgetConversation(conversationID string)
 }
 
 // MultiModalAgent extends Agent with support for multi-modal content (images, etc.).

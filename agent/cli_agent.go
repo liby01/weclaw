@@ -18,13 +18,12 @@ type CLIAgent struct {
 	name         string
 	command      string
 	args         []string          // extra args from config
-	cwd          string            // working directory (global default)
+	cwd          string            // working directory
 	env          map[string]string // extra environment variables
 	model        string
 	systemPrompt string
 	mu           sync.Mutex
 	sessions     map[string]string // conversationID -> session ID for multi-turn
-	cwdOverrides map[string]string // conversationID -> per-user cwd override
 }
 
 // CLIAgentConfig holds configuration for a CLI agent.
@@ -53,7 +52,6 @@ func NewCLIAgent(cfg CLIAgentConfig) *CLIAgent {
 		model:        cfg.Model,
 		systemPrompt: cfg.SystemPrompt,
 		sessions:     make(map[string]string),
-		cwdOverrides: make(map[string]string),
 	}
 }
 
@@ -98,42 +96,18 @@ func (a *CLIAgent) ResetSession(_ context.Context, conversationID string) (strin
 	return "", nil
 }
 
-// SetCwd changes the global default working directory for subsequent CLI invocations.
+// SetCwd changes the working directory for subsequent CLI invocations.
 func (a *CLIAgent) SetCwd(cwd string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.cwd = cwd
 }
 
-// SetConversationCwd sets a per-conversation cwd override for user isolation.
-func (a *CLIAgent) SetConversationCwd(conversationID, cwd string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.cwdOverrides[conversationID] = cwd
-}
-
-// resolveCwd returns the cwd for a conversation: per-conversation override if set, else global default.
-// Callers must hold a.mu.
-func (a *CLIAgent) resolveCwd(conversationID string) string {
-	if override, ok := a.cwdOverrides[conversationID]; ok {
-		return override
-	}
-	return a.cwd
-}
-
-// ForgetConversation drops all state held for a conversation.
-func (a *CLIAgent) ForgetConversation(conversationID string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	delete(a.sessions, conversationID)
-	delete(a.cwdOverrides, conversationID)
-}
-
 // Chat sends a message to the CLI agent and returns the response.
 func (a *CLIAgent) Chat(ctx context.Context, conversationID string, message string) (string, error) {
 	switch a.name {
 	case "codex":
-		return a.chatCodex(ctx, conversationID, message)
+		return a.chatCodex(ctx, message)
 	case "antigravity":
 		return a.chatAntigravity(ctx, conversationID, message)
 	default:
@@ -232,11 +206,8 @@ func (a *CLIAgent) chatClaude(ctx context.Context, conversationID string, messag
 	}
 
 	cmd := exec.CommandContext(ctx, a.command, args...)
-	a.mu.Lock()
-	cwd := a.resolveCwd(conversationID)
-	a.mu.Unlock()
-	if cwd != "" {
-		cmd.Dir = cwd
+	if a.cwd != "" {
+		cmd.Dir = a.cwd
 	}
 	if len(a.env) > 0 {
 		cmdEnv, err := mergeEnv(os.Environ(), a.env)
@@ -337,7 +308,7 @@ func (a *CLIAgent) chatClaude(ctx context.Context, conversationID string, messag
 }
 
 // chatCodex handles codex CLI invocation using "codex exec".
-func (a *CLIAgent) chatCodex(ctx context.Context, conversationID string, message string) (string, error) {
+func (a *CLIAgent) chatCodex(ctx context.Context, message string) (string, error) {
 	args := []string{"exec", message}
 	if a.model != "" {
 		args = append(args, "--model", a.model)
@@ -347,11 +318,8 @@ func (a *CLIAgent) chatCodex(ctx context.Context, conversationID string, message
 
 	log.Printf("[cli] running codex exec (command=%s)", a.command)
 	cmd := exec.CommandContext(ctx, a.command, args...)
-	a.mu.Lock()
-	cwd := a.resolveCwd(conversationID)
-	a.mu.Unlock()
-	if cwd != "" {
-		cmd.Dir = cwd
+	if a.cwd != "" {
+		cmd.Dir = a.cwd
 	}
 	if len(a.env) > 0 {
 		cmdEnv, err := mergeEnv(os.Environ(), a.env)
@@ -405,11 +373,8 @@ func (a *CLIAgent) chatAntigravity(ctx context.Context, conversationID string, m
 	args = append(args, a.args...)
 
 	cmd := exec.CommandContext(ctx, a.command, args...)
-	a.mu.Lock()
-	cwd := a.resolveCwd(conversationID)
-	a.mu.Unlock()
-	if cwd != "" {
-		cmd.Dir = cwd
+	if a.cwd != "" {
+		cmd.Dir = a.cwd
 	}
 	if len(a.env) > 0 {
 		cmdEnv, err := mergeEnv(os.Environ(), a.env)

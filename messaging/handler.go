@@ -15,65 +15,6 @@ import (
 	"github.com/fastclaw-ai/weclaw/ilink"
 )
 
-// userWorkspaceDir returns a per-user workspace directory under ~/.weclaw/workspaces/<id>.
-// The directory is created lazily on first call for each user. If the userID
-// cannot produce a safe directory name, the shared default workspace is used.
-func userWorkspaceDir(userID string) string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		home = os.TempDir()
-	}
-
-	name := sanitizeWorkspaceName(userID)
-	if name == "" {
-		// Unusable userID — fall back to the shared workspace rather than
-		// writing into the workspaces parent directory.
-		dir := filepath.Join(home, ".weclaw", "workspace")
-		os.MkdirAll(dir, 0o755)
-		return dir
-	}
-
-	dir := filepath.Join(home, ".weclaw", "workspaces", name)
-	os.MkdirAll(dir, 0o755)
-	return dir
-}
-
-// sanitizeWorkspaceName derives a filesystem-safe directory name from a userID.
-// It takes the part before "@" and strips characters that could escape the
-// workspaces root. Returns an empty string if nothing usable remains.
-func sanitizeWorkspaceName(userID string) string {
-	// Keep only the local part. An ID starting with "@" has no local part, so
-	// falling through to the domain would make unrelated users share a directory.
-	name := userID
-	if idx := strings.Index(name, "@"); idx >= 0 {
-		name = name[:idx]
-	}
-
-	name = strings.Map(func(r rune) rune {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
-			return r
-		case r == '-', r == '_':
-			return r
-		default:
-			return -1
-		}
-	}, name)
-
-	if len(name) > 64 {
-		name = name[:64]
-	}
-	return name
-}
-
-// userIDFromConversationKey extracts the raw userID from a "botID:userID" key.
-func userIDFromConversationKey(key string) string {
-	if idx := strings.Index(key, ":"); idx >= 0 {
-		return key[idx+1:]
-	}
-	return key
-}
-
 // AgentFactory creates an agent by config name. Returns nil if the name is unknown.
 type AgentFactory func(ctx context.Context, name string) agent.Agent
 
@@ -109,12 +50,6 @@ type pendingMessage struct {
 	msg             ilink.WeixinMessage // last message (for contextToken etc.)
 	conversationKey string
 	timer           *time.Timer
-
-	// gen distinguishes this buffer from later buffers for the same
-	// conversation. Resetting an AfterFunc timer that has already fired causes
-	// the callback to run a second time, which would otherwise flush whatever
-	// buffer happens to occupy the map at that moment.
-	gen uint64
 }
 
 // Handler processes incoming WeChat messages and dispatches replies.
@@ -132,18 +67,8 @@ type Handler struct {
 	saveDir       string     // directory to save images/files to
 	seenMsgs      sync.Map   // map[int64]time.Time — dedup by message_id
 
-	// userCwd holds working directories explicitly chosen via /cwd, keyed by
-	// conversationKey. These take precedence over the per-user default
-	// workspace and must not be overwritten by routine dispatch.
-	userCwd map[string]string
-
-	// lastActive records when each conversation was last seen, so stale
-	// per-conversation state can be reclaimed.
-	lastActive map[string]time.Time
-
 	pendingMu sync.Mutex
 	pending   map[string]*pendingMessage // conversationKey -> buffered parts
-	pendingGen uint64                    // monotonically increasing buffer generation
 }
 
 // NewHandler creates a new message handler.
@@ -151,8 +76,6 @@ func NewHandler(factory AgentFactory, saveDefault SaveDefaultFunc) *Handler {
 	return &Handler{
 		agents:        make(map[string]agent.Agent),
 		agentWorkDirs: make(map[string]string),
-		userCwd:       make(map[string]string),
-		lastActive:    make(map[string]time.Time),
 		factory:       factory,
 		saveDefault:   saveDefault,
 		pending:       make(map[string]*pendingMessage),
@@ -162,68 +85,6 @@ func NewHandler(factory AgentFactory, saveDefault SaveDefaultFunc) *Handler {
 // SetSaveDir sets the directory for saving images and files.
 func (h *Handler) SetSaveDir(dir string) {
 	h.saveDir = dir
-}
-
-// resolveConversationCwd returns the working directory for a conversation.
-// A directory explicitly chosen via /cwd wins; otherwise the per-user default
-// workspace is used.
-func (h *Handler) resolveConversationCwd(conversationKey string) string {
-	h.mu.RLock()
-	custom, ok := h.userCwd[conversationKey]
-	h.mu.RUnlock()
-	if ok && custom != "" {
-		return custom
-	}
-	return userWorkspaceDir(userIDFromConversationKey(conversationKey))
-}
-
-// touchConversation records activity so stale state can be reclaimed later.
-func (h *Handler) touchConversation(conversationKey string) {
-	h.mu.Lock()
-	if h.lastActive == nil {
-		h.lastActive = make(map[string]time.Time)
-	}
-	h.lastActive[conversationKey] = time.Now()
-	h.mu.Unlock()
-}
-
-// conversationStateTTL bounds how long per-conversation state is retained
-// after the last message from that conversation.
-const conversationStateTTL = 24 * time.Hour
-
-// cleanConversationState drops per-conversation state for conversations that
-// have been idle beyond conversationStateTTL.
-func (h *Handler) cleanConversationState() {
-	cutoff := time.Now().Add(-conversationStateTTL)
-
-	h.mu.Lock()
-	var stale []string
-	for key, seen := range h.lastActive {
-		if seen.Before(cutoff) {
-			stale = append(stale, key)
-		}
-	}
-	for _, key := range stale {
-		delete(h.lastActive, key)
-		delete(h.userCwd, key)
-	}
-	agents := make([]agent.Agent, 0, len(h.agents))
-	for _, ag := range h.agents {
-		agents = append(agents, ag)
-	}
-	h.mu.Unlock()
-
-	if len(stale) == 0 {
-		return
-	}
-
-	for _, key := range stale {
-		h.contextTokens.Delete(key)
-		for _, ag := range agents {
-			ag.ForgetConversation(key)
-		}
-	}
-	log.Printf("[handler] reclaimed state for %d idle conversation(s)", len(stale))
 }
 
 // cleanSeenMsgs removes entries older than 5 minutes from the dedup cache.
@@ -439,17 +300,11 @@ func (h *Handler) parseCommand(text string) ([]string, string) {
 
 // HandleMessage processes a single incoming message.
 func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage) {
-	// Only process user messages that are finished. Log the discards: without
-	// this there is no way to tell a message the API never delivered from one
-	// that arrived in an unexpected state.
+	// Only process user messages that are finished
 	if msg.MessageType != ilink.MessageTypeUser {
-		log.Printf("[handler] ignoring message from %s (message_id=%d, type=%d, state=%d, items=%s): not a user message",
-			msg.FromUserID, msg.MessageID, msg.MessageType, msg.MessageState, describeItemTypes(msg))
 		return
 	}
 	if msg.MessageState != ilink.MessageStateFinish {
-		log.Printf("[handler] ignoring message from %s (message_id=%d, type=%d, state=%d, items=%s): not finished",
-			msg.FromUserID, msg.MessageID, msg.MessageType, msg.MessageState, describeItemTypes(msg))
 		return
 	}
 
@@ -463,18 +318,11 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	if msg.MessageID != 0 {
 		dedupeKey := fmt.Sprintf("%s:%d", botID, msg.MessageID)
 		if _, loaded := h.seenMsgs.LoadOrStore(dedupeKey, time.Now()); loaded {
-			log.Printf("[handler] ignoring duplicate message from %s (message_id=%d, items=%s)",
-				msg.FromUserID, msg.MessageID, describeItemTypes(msg))
 			return
 		}
 		// Clean up old entries periodically (fire-and-forget)
-		go func() {
-			h.cleanSeenMsgs()
-			h.cleanConversationState()
-		}()
+		go h.cleanSeenMsgs()
 	}
-
-	h.touchConversation(conversationKey)
 
 	// Extract text from item list (text message or voice transcription)
 	text := extractText(msg)
@@ -489,13 +337,11 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	hasMedia := msgHasMedia(msg)
 
 	if text == "" && !hasMedia {
-		log.Printf("[handler] skipping message from %s with no usable content (message_id=%d, items=%s)",
-			msg.FromUserID, msg.MessageID, describeItemTypes(msg))
+		log.Printf("[handler] received non-text message from %s, skipping", msg.FromUserID)
 		return
 	}
 
-	log.Printf("[handler] received from %s (bot=%s, message_id=%d, items=%s): %q (media=%t)",
-		msg.FromUserID, botID, msg.MessageID, describeItemTypes(msg), truncate(text, 80), hasMedia)
+	log.Printf("[handler] received from %s (bot=%s): %q (media=%t)", msg.FromUserID, botID, truncate(text, 80), hasMedia)
 
 	// Store context token for this user
 	h.contextTokens.Store(conversationKey, msg.ContextToken)
@@ -538,17 +384,13 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 		}
 		return
 	} else if trimmed == "/new" || trimmed == "/clear" {
-		// Drop anything still buffered so it cannot leak into the fresh session.
-		if dropped := h.takePending(conversationKey); dropped != nil {
-			log.Printf("[handler] discarded buffered parts for %s on /new", conversationKey)
-		}
 		reply := h.resetDefaultSession(ctx, conversationKey)
 		if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
 			log.Printf("[handler] failed to send reply to %s: %v", msg.FromUserID, err)
 		}
 		return
 	} else if strings.HasPrefix(trimmed, "/cwd") {
-		reply := h.handleCwd(ctx, trimmed, conversationKey)
+		reply := h.handleCwd(trimmed)
 		if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
 			log.Printf("[handler] failed to send reply to %s: %v", msg.FromUserID, err)
 		}
@@ -617,21 +459,8 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 		}
 	}()
 
-	// A buffered image the user sent moments before addressing an agent belongs
-	// with this request, so fold it in rather than dispatching it separately.
-	rawMsgs := []ilink.WeixinMessage{msg}
-	if buffered := h.takePending(conversationKey); buffered != nil {
-		log.Printf("[handler] merged %d buffered part(s) into agent command for %s", len(buffered.rawMsgs), conversationKey)
-		rawMsgs = append(buffered.rawMsgs, msg)
-		if buffered.text != "" {
-			message = buffered.text + "\n" + message
-		}
-	}
-
-	var mediaContent []agent.ContentBlock
-	for _, rawMsg := range rawMsgs {
-		mediaContent = append(mediaContent, h.extractMediaContent(ctx, rawMsg)...)
-	}
+	// For named agent commands, download media now and dispatch immediately
+	mediaContent := h.extractMediaContent(ctx, msg)
 
 	if len(knownNames) == 1 {
 		// Single agent
@@ -679,13 +508,11 @@ func (h *Handler) coalesceAndDispatch(ctx context.Context, client *ilink.Client,
 	}
 
 	// Create new pending message
-	h.pendingGen++
 	pm := &pendingMessage{
 		text:            text,
 		client:          client,
 		msg:             msg,
 		conversationKey: conversationKey,
-		gen:             h.pendingGen,
 	}
 	if msgHasMedia(msg) {
 		pm.rawMsgs = append(pm.rawMsgs, msg)
@@ -696,55 +523,29 @@ func (h *Handler) coalesceAndDispatch(ctx context.Context, client *ilink.Client,
 	log.Printf("[handler] new coalesce buffer for %s (text=%t, hasMedia=%t, window=%s)", conversationKey, text != "", msgHasMedia(msg), window)
 
 	// Start timer — when it fires, download media and dispatch the merged message
-	gen := pm.gen
 	pm.timer = time.AfterFunc(window, func() {
 		h.pendingMu.Lock()
 		p := h.pending[conversationKey]
-		// Resetting an already-fired AfterFunc timer schedules the callback
-		// again, so this may be a stale invocation aimed at a buffer that has
-		// already been dispatched. Only flush the buffer this timer owns.
-		if p == nil || p.gen != gen {
-			h.pendingMu.Unlock()
-			return
-		}
 		delete(h.pending, conversationKey)
 		h.pendingMu.Unlock()
 
-		h.dispatchPending(ctx, p)
+		if p == nil {
+			return
+		}
+
+		// Download media from all buffered raw messages (deferred to here)
+		var allMedia []agent.ContentBlock
+		for _, rawMsg := range p.rawMsgs {
+			media := h.extractMediaContent(ctx, rawMsg)
+			allMedia = append(allMedia, media...)
+		}
+
+		log.Printf("[handler] dispatching coalesced message for %s (text=%q, media=%d)", conversationKey, truncate(p.text, 40), len(allMedia))
+		clientID := NewClientID()
+		h.sendToDefaultAgent(ctx, p.client, p.msg, p.conversationKey, p.text, allMedia, clientID)
 	})
 
 	h.pendingMu.Unlock()
-}
-
-// dispatchPending downloads any buffered media and sends the merged message to
-// the default agent.
-func (h *Handler) dispatchPending(ctx context.Context, p *pendingMessage) {
-	var allMedia []agent.ContentBlock
-	for _, rawMsg := range p.rawMsgs {
-		allMedia = append(allMedia, h.extractMediaContent(ctx, rawMsg)...)
-	}
-
-	log.Printf("[handler] dispatching coalesced message for %s (text=%q, media=%d)", p.conversationKey, truncate(p.text, 40), len(allMedia))
-	h.sendToDefaultAgent(ctx, p.client, p.msg, p.conversationKey, p.text, allMedia, NewClientID())
-}
-
-// takePending removes and returns the buffered parts for a conversation,
-// stopping its timer. Returns nil when nothing is buffered.
-func (h *Handler) takePending(conversationKey string) *pendingMessage {
-	h.pendingMu.Lock()
-	defer h.pendingMu.Unlock()
-
-	p := h.pending[conversationKey]
-	if p == nil {
-		return nil
-	}
-	delete(h.pending, conversationKey)
-	if p.timer != nil {
-		p.timer.Stop()
-	}
-	// Generations are globally unique, so a timer that already fired and is
-	// waiting on the mutex will not match any buffer created after this one.
-	return p
 }
 
 // coalescePickWindow returns the appropriate coalesce window duration.
@@ -766,38 +567,6 @@ func msgHasMedia(msg ilink.WeixinMessage) bool {
 		}
 	}
 	return false
-}
-
-// describeItemTypes renders a message's item types for diagnostics, so an
-// unexpected or unhandled payload is identifiable from the log alone.
-func describeItemTypes(msg ilink.WeixinMessage) string {
-	if len(msg.ItemList) == 0 {
-		return "[]"
-	}
-	names := make([]string, 0, len(msg.ItemList))
-	for _, item := range msg.ItemList {
-		names = append(names, itemTypeName(item.Type))
-	}
-	return "[" + strings.Join(names, " ") + "]"
-}
-
-func itemTypeName(t int) string {
-	switch t {
-	case ilink.ItemTypeNone:
-		return "none"
-	case ilink.ItemTypeText:
-		return "text"
-	case ilink.ItemTypeImage:
-		return "image"
-	case ilink.ItemTypeVoice:
-		return "voice"
-	case ilink.ItemTypeFile:
-		return "file"
-	case ilink.ItemTypeVideo:
-		return "video"
-	default:
-		return fmt.Sprintf("unknown(%d)", t)
-	}
 }
 
 // sendToDefaultAgent sends the message to the default agent and replies.
@@ -825,7 +594,7 @@ func (h *Handler) sendToDefaultAgent(ctx context.Context, client *ilink.Client, 
 		reply = "[echo] " + text
 	}
 
-	h.sendReplyWithMedia(ctx, client, msg, defaultName, conversationKey, reply, clientID)
+	h.sendReplyWithMedia(ctx, client, msg, defaultName, reply, clientID)
 }
 
 // sendToNamedAgent sends the message to a specific agent and replies.
@@ -842,7 +611,7 @@ func (h *Handler) sendToNamedAgent(ctx context.Context, client *ilink.Client, ms
 	if err != nil {
 		reply = fmt.Sprintf("Error: %v", err)
 	}
-	h.sendReplyWithMedia(ctx, client, msg, name, conversationKey, reply, clientID)
+	h.sendReplyWithMedia(ctx, client, msg, name, reply, clientID)
 }
 
 // broadcastToAgents sends the message to multiple agents in parallel.
@@ -876,14 +645,14 @@ func (h *Handler) broadcastToAgents(ctx context.Context, client *ilink.Client, m
 		r := <-ch
 		reply := fmt.Sprintf("[%s] %s", r.name, r.reply)
 		clientID := NewClientID()
-		h.sendReplyWithMedia(ctx, client, msg, r.name, conversationKey, reply, clientID)
+		h.sendReplyWithMedia(ctx, client, msg, r.name, reply, clientID)
 	}
 }
 
 // sendReplyWithMedia sends a text reply and any extracted image URLs.
-func (h *Handler) sendReplyWithMedia(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, agentName, conversationKey, reply, clientID string) {
+func (h *Handler) sendReplyWithMedia(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, agentName, reply, clientID string) {
 	imageURLs := ExtractImageURLs(reply)
-	allowedRoots := h.allowedAttachmentRoots(agentName, conversationKey)
+	allowedRoots := h.allowedAttachmentRoots(agentName)
 	attachmentPaths := extractReplyAttachmentPaths(reply, allowedRoots)
 
 	var sentPaths []string
@@ -924,14 +693,8 @@ func (h *Handler) sendReplyWithMedia(ctx context.Context, client *ilink.Client, 
 	}
 }
 
-func (h *Handler) allowedAttachmentRoots(agentName, conversationKey string) []string {
+func (h *Handler) allowedAttachmentRoots(agentName string) []string {
 	roots := []string{defaultAttachmentWorkspace()}
-
-	// The directory the agent is actually working in for this conversation —
-	// either the per-user workspace or one the user selected via /cwd.
-	if conversationKey != "" {
-		roots = append(roots, h.resolveConversationCwd(conversationKey))
-	}
 
 	h.mu.RLock()
 	agentDir := h.agentWorkDirs[agentName]
@@ -947,17 +710,12 @@ func (h *Handler) allowedAttachmentRoots(agentName, conversationKey string) []st
 }
 
 // chatWithAgent sends a message to an agent and returns the reply, with logging.
-// It also ensures the per-user workspace directory is set before dispatching.
-func (h *Handler) chatWithAgent(ctx context.Context, ag agent.Agent, conversationKey, message string) (string, error) {
+func (h *Handler) chatWithAgent(ctx context.Context, ag agent.Agent, userID, message string) (string, error) {
 	info := ag.Info()
-	log.Printf("[handler] dispatching to agent (%s) for %s", info, conversationKey)
-
-	// Point the agent at this conversation's workspace. resolveConversationCwd
-	// preserves a directory the user chose via /cwd.
-	ag.SetConversationCwd(conversationKey, h.resolveConversationCwd(conversationKey))
+	log.Printf("[handler] dispatching to agent (%s) for %s", info, userID)
 
 	start := time.Now()
-	reply, err := ag.Chat(ctx, conversationKey, message)
+	reply, err := ag.Chat(ctx, userID, message)
 	elapsed := time.Since(start)
 
 	if err != nil {
@@ -972,9 +730,9 @@ func (h *Handler) chatWithAgent(ctx context.Context, ag agent.Agent, conversatio
 // chatWithAgentMultiModal sends text and optional media to an agent.
 // If the agent supports MultiModalAgent and there is media content, uses ChatWithContent.
 // Otherwise falls back to text-only Chat.
-func (h *Handler) chatWithAgentMultiModal(ctx context.Context, ag agent.Agent, conversationKey, text string, media []agent.ContentBlock) (string, error) {
+func (h *Handler) chatWithAgentMultiModal(ctx context.Context, ag agent.Agent, userID, text string, media []agent.ContentBlock) (string, error) {
 	if len(media) == 0 {
-		return h.chatWithAgent(ctx, ag, conversationKey, text)
+		return h.chatWithAgent(ctx, ag, userID, text)
 	}
 
 	mm, ok := ag.(agent.MultiModalAgent)
@@ -986,7 +744,7 @@ func (h *Handler) chatWithAgentMultiModal(ctx context.Context, ag agent.Agent, c
 		} else {
 			text = desc
 		}
-		return h.chatWithAgent(ctx, ag, conversationKey, text)
+		return h.chatWithAgent(ctx, ag, userID, text)
 	}
 
 	// Build content blocks: text first, then media
@@ -997,14 +755,10 @@ func (h *Handler) chatWithAgentMultiModal(ctx context.Context, ag agent.Agent, c
 	content = append(content, media...)
 
 	info := ag.Info()
-	log.Printf("[handler] dispatching multi-modal (%d blocks) to agent (%s) for %s", len(content), info, conversationKey)
-
-	// Point the agent at this conversation's workspace. resolveConversationCwd
-	// preserves a directory the user chose via /cwd.
-	ag.SetConversationCwd(conversationKey, h.resolveConversationCwd(conversationKey))
+	log.Printf("[handler] dispatching multi-modal (%d blocks) to agent (%s) for %s", len(content), info, userID)
 
 	start := time.Now()
-	reply, err := mm.ChatWithContent(ctx, conversationKey, content)
+	reply, err := mm.ChatWithContent(ctx, userID, content)
 	elapsed := time.Since(start)
 
 	if err != nil {
@@ -1199,13 +953,17 @@ func (h *Handler) resetDefaultSession(ctx context.Context, userID string) string
 	return fmt.Sprintf("已创建新的%s会话", name)
 }
 
-// handleCwd handles the /cwd command. It updates the working directory for the
-// requesting user only, and recreates their agent sessions so the new directory
-// takes effect immediately (ACP fixes a session's cwd at creation time).
-func (h *Handler) handleCwd(ctx context.Context, trimmed, conversationKey string) string {
+// handleCwd handles the /cwd command. It updates the working directory for all running agents.
+func (h *Handler) handleCwd(trimmed string) string {
 	arg := strings.TrimSpace(strings.TrimPrefix(trimmed, "/cwd"))
 	if arg == "" {
-		return fmt.Sprintf("cwd: %s", h.resolveConversationCwd(conversationKey))
+		// No path provided — show current cwd of default agent
+		ag := h.getDefaultAgent()
+		if ag == nil {
+			return "No agent running."
+		}
+		info := ag.Info()
+		return fmt.Sprintf("cwd: (check agent config)\nagent: %s", info.Name)
 	}
 
 	// Expand ~ to home directory
@@ -1236,38 +994,26 @@ func (h *Handler) handleCwd(ctx context.Context, trimmed, conversationKey string
 		return fmt.Sprintf("Not a directory: %s", absPath)
 	}
 
-	// Record the choice so routine dispatch stops falling back to the default
-	// per-user workspace.
-	h.mu.Lock()
-	if h.userCwd == nil {
-		h.userCwd = make(map[string]string)
-	}
-	h.userCwd[conversationKey] = absPath
+	// Update cwd on all running agents
+	h.mu.RLock()
 	agents := make(map[string]agent.Agent, len(h.agents))
 	for name, ag := range h.agents {
 		agents[name] = ag
 	}
+	h.mu.RUnlock()
+
+	for name, ag := range agents {
+		ag.SetCwd(absPath)
+		log.Printf("[handler] updated cwd for agent %s: %s", name, absPath)
+	}
+
+	h.mu.Lock()
+	for name := range agents {
+		h.agentWorkDirs[name] = absPath
+	}
 	h.mu.Unlock()
 
-	for name, ag := range agents {
-		ag.SetConversationCwd(conversationKey, absPath)
-		log.Printf("[handler] updated per-user cwd for agent %s, conversation %s: %s", name, conversationKey, absPath)
-	}
-
-	// An ACP session's cwd is fixed when the session is created, so an existing
-	// session would keep using the old directory. Recreate it.
-	var resetFailures []string
-	for name, ag := range agents {
-		if _, err := ag.ResetSession(ctx, conversationKey); err != nil {
-			log.Printf("[handler] failed to recreate session for agent %s after /cwd: %v", name, err)
-			resetFailures = append(resetFailures, name)
-		}
-	}
-
-	if len(resetFailures) > 0 {
-		return fmt.Sprintf("cwd: %s\n会话重建失败(%s)，请手动发送 /new", absPath, strings.Join(resetFailures, ", "))
-	}
-	return fmt.Sprintf("cwd: %s\n已重建会话，新目录立即生效", absPath)
+	return fmt.Sprintf("cwd: %s", absPath)
 }
 
 // buildStatus returns a short status string showing the current default agent.
