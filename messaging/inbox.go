@@ -10,6 +10,83 @@ import (
 )
 
 const incomingInboxName = "inbox"
+const maxInboxRecords = 30
+
+type inboxRecord struct {
+	Kind string
+	Name string
+	Path string
+	At   time.Time
+}
+
+func (h *Handler) rememberInboxFile(conversationKey, kind, name, path string) {
+	if h == nil || conversationKey == "" || path == "" {
+		return
+	}
+	h.inboxMu.Lock()
+	defer h.inboxMu.Unlock()
+	if h.inbox == nil {
+		h.inbox = make(map[string][]inboxRecord)
+	}
+	list := append(h.inbox[conversationKey], inboxRecord{
+		Kind: kind,
+		Name: name,
+		Path: path,
+		At:   time.Now(),
+	})
+	if len(list) > maxInboxRecords {
+		list = list[len(list)-maxInboxRecords:]
+	}
+	h.inbox[conversationKey] = list
+}
+
+func (h *Handler) clearInbox(conversationKey string) {
+	if h == nil || conversationKey == "" {
+		return
+	}
+	h.inboxMu.Lock()
+	delete(h.inbox, conversationKey)
+	h.inboxMu.Unlock()
+}
+
+func (h *Handler) formatInboxInventory(conversationKey string) string {
+	if h == nil || conversationKey == "" {
+		return ""
+	}
+	h.inboxMu.Lock()
+	list := append([]inboxRecord(nil), h.inbox[conversationKey]...)
+	h.inboxMu.Unlock()
+	if len(list) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	b.WriteString("[本会话已收文件。用户若要求发回某张图或某个文件，请单独一行输出对应绝对路径，不要只用文字描述]")
+	for _, item := range list {
+		b.WriteString("\n- ")
+		b.WriteString(item.At.Format("15:04"))
+		b.WriteString(" ")
+		b.WriteString(item.Kind)
+		if item.Name != "" {
+			b.WriteString(" ")
+			b.WriteString(item.Name)
+		}
+		b.WriteString(" ")
+		b.WriteString(item.Path)
+	}
+	return b.String()
+}
+
+func (h *Handler) withInboxContext(conversationKey, text string) string {
+	inv := h.formatInboxInventory(conversationKey)
+	if inv == "" {
+		return text
+	}
+	if text == "" {
+		return inv
+	}
+	return inv + "\n\n" + text
+}
 
 // saveIncomingFile writes a received WeChat file under
 // <workspace>/inbox/<user>/<timestamp>_<filename> and returns the absolute path.

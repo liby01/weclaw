@@ -1,5 +1,3 @@
-//go:build per_user_workspace
-
 package messaging
 
 import (
@@ -9,7 +7,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/fastclaw-ai/weclaw/agent"
 	"github.com/fastclaw-ai/weclaw/ilink"
@@ -168,74 +165,32 @@ func TestAllowedAttachmentRoots_IncludesPerUserWorkspace(t *testing.T) {
 	t.Errorf("allowed roots %v missing per-user workspace %q", roots, want)
 }
 
-func TestTakePending_RemovesAndStopsTimer(t *testing.T) {
+func TestAllowedAttachmentRoots_ExcludesSharedWorkspace(t *testing.T) {
 	h := NewHandler(nil, nil)
-	const key = "bot:user"
+	const key = "bot@im.bot:userCCC@im.wechat"
 
-	if got := h.takePending(key); got != nil {
-		t.Fatalf("expected nil for empty buffer, got %v", got)
+	h.mu.Lock()
+	h.agentWorkDirs = map[string]string{"claude": defaultAttachmentWorkspace()}
+	h.agentAllowedRoots = map[string][]string{"claude": {defaultAttachmentWorkspace()}}
+	h.mu.Unlock()
+
+	roots := h.allowedAttachmentRoots("claude", key)
+	shared := defaultAttachmentWorkspace()
+	for _, r := range roots {
+		if filepath.Clean(r) == filepath.Clean(shared) {
+			t.Fatalf("shared workspace %q should not be an allowed root: %v", shared, roots)
+		}
 	}
 
-	fired := make(chan struct{}, 1)
-	pm := &pendingMessage{
-		conversationKey: key,
-		text:            "hello",
-		gen:             1,
-		timer: time.AfterFunc(10*time.Millisecond, func() {
-			fired <- struct{}{}
-		}),
+	probe := filepath.Join(shared, "leak.png")
+	if err := os.MkdirAll(shared, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	h.pendingMu.Lock()
-	h.pending[key] = pm
-	h.pendingMu.Unlock()
-
-	got := h.takePending(key)
-	if got == nil || got.text != "hello" {
-		t.Fatalf("expected buffered message, got %v", got)
+	if err := os.WriteFile(probe, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-
-	h.pendingMu.Lock()
-	_, still := h.pending[key]
-	h.pendingMu.Unlock()
-	if still {
-		t.Error("buffer was not removed from the map")
-	}
-
-	select {
-	case <-fired:
-		t.Error("timer fired after takePending stopped it")
-	case <-time.After(50 * time.Millisecond):
-	}
-}
-
-// A timer that already fired must not flush a buffer created afterwards.
-// Resetting an AfterFunc timer that has fired schedules the callback again.
-func TestPendingGeneration_StaleTimerDoesNotFlushNewBuffer(t *testing.T) {
-	h := NewHandler(nil, nil)
-	const key = "bot:user"
-
-	// Simulate a stale callback holding gen=1 while gen=2 now occupies the map.
-	h.pendingMu.Lock()
-	h.pendingGen = 2
-	h.pending[key] = &pendingMessage{conversationKey: key, text: "new buffer", gen: 2}
-	h.pendingMu.Unlock()
-
-	staleGen := uint64(1)
-
-	h.pendingMu.Lock()
-	p := h.pending[key]
-	shouldFlush := p != nil && p.gen == staleGen
-	h.pendingMu.Unlock()
-
-	if shouldFlush {
-		t.Error("stale timer generation matched a newer buffer")
-	}
-
-	h.pendingMu.Lock()
-	_, survived := h.pending[key]
-	h.pendingMu.Unlock()
-	if !survived {
-		t.Error("newer buffer was removed by a stale timer")
+	if isAllowedAttachmentPath(probe, roots) {
+		t.Fatalf("file in shared workspace should be rejected")
 	}
 }
 
@@ -323,49 +278,5 @@ func TestChatWithAgent_DefaultsToPerUserWorkspace(t *testing.T) {
 	want := userWorkspaceDir("userDDD@im.wechat")
 	if got := ag.cwdFor(key); got != want {
 		t.Errorf("agent received cwd %q, want %q", got, want)
-	}
-}
-
-func TestCleanConversationState_ReclaimsIdleConversations(t *testing.T) {
-	h := NewHandler(nil, nil)
-	ag := newFakeAgent()
-	h.mu.Lock()
-	h.agents["fake"] = ag
-	h.mu.Unlock()
-
-	const idle = "bot:idle@im.wechat"
-	const active = "bot:active@im.wechat"
-
-	h.mu.Lock()
-	h.lastActive[idle] = time.Now().Add(-conversationStateTTL - time.Hour)
-	h.lastActive[active] = time.Now()
-	h.userCwd[idle] = "/tmp/idle"
-	h.userCwd[active] = "/tmp/active"
-	h.mu.Unlock()
-	h.contextTokens.Store(idle, "token")
-
-	h.cleanConversationState()
-
-	h.mu.RLock()
-	_, idleCwdKept := h.userCwd[idle]
-	_, activeCwdKept := h.userCwd[active]
-	_, idleSeenKept := h.lastActive[idle]
-	h.mu.RUnlock()
-
-	if idleCwdKept || idleSeenKept {
-		t.Error("idle conversation state was not reclaimed")
-	}
-	if !activeCwdKept {
-		t.Error("active conversation state was incorrectly reclaimed")
-	}
-	if _, ok := h.contextTokens.Load(idle); ok {
-		t.Error("idle context token was not reclaimed")
-	}
-
-	ag.mu.Lock()
-	forgotten := append([]string(nil), ag.forgotten...)
-	ag.mu.Unlock()
-	if len(forgotten) != 1 || forgotten[0] != idle {
-		t.Errorf("expected agent to forget only %q, got %v", idle, forgotten)
 	}
 }

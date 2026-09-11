@@ -98,8 +98,11 @@ type Agent interface {
 	// Info returns metadata about this agent.
 	Info() AgentInfo
 
-	// SetCwd changes the working directory for subsequent operations.
+	// SetCwd changes the global default working directory for subsequent operations.
 	SetCwd(cwd string)
+
+	// SetConversationCwd sets a per-conversation working directory override.
+	SetConversationCwd(conversationID, cwd string)
 }
 
 // MultiModalAgent extends Agent with support for multi-modal content (images, etc.).

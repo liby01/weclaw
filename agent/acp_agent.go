@@ -32,8 +32,9 @@ type ACPAgent struct {
 	scanner  *bufio.Scanner
 	started  bool
 	nextID   atomic.Int64
-	sessions map[string]string // conversationID -> sessionID (legacy ACP)
-	threads  map[string]string // conversationID -> threadID (codex app-server)
+	sessions     map[string]string // conversationID -> sessionID (legacy ACP)
+	threads      map[string]string // conversationID -> threadID (codex app-server)
+	cwdOverrides map[string]string // conversationID -> per-user cwd
 
 	// pending tracks in-flight JSON-RPC requests
 	pendingMu sync.Mutex
@@ -208,6 +209,7 @@ func NewACPAgent(cfg ACPAgentConfig) *ACPAgent {
 		protocol:     protocol,
 		sessions:     make(map[string]string),
 		threads:      make(map[string]string),
+		cwdOverrides: make(map[string]string),
 		pending:      make(map[int64]chan *rpcResponse),
 		notifyCh:     make(map[string]chan *sessionUpdate),
 		turnCh:       make(map[string]chan *codexTurnEvent),
@@ -326,11 +328,28 @@ func (a *ACPAgent) Stop() {
 	a.started = false
 }
 
-// SetCwd changes the working directory for subsequent sessions.
+// SetCwd changes the global default working directory for subsequent sessions.
 func (a *ACPAgent) SetCwd(cwd string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.cwd = cwd
+}
+
+// SetConversationCwd sets a per-conversation cwd override for user isolation.
+func (a *ACPAgent) SetConversationCwd(conversationID, cwd string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.cwdOverrides == nil {
+		a.cwdOverrides = make(map[string]string)
+	}
+	a.cwdOverrides[conversationID] = cwd
+}
+
+func (a *ACPAgent) resolveCwd(conversationID string) string {
+	if override, ok := a.cwdOverrides[conversationID]; ok && override != "" {
+		return override
+	}
+	return a.cwd
 }
 
 // ResetSession clears the existing session for the given conversationID and
@@ -504,10 +523,11 @@ func (a *ACPAgent) getOrCreateSession(ctx context.Context, conversationID string
 	// Mark as "creating" to prevent concurrent creation for the same conversationID.
 	// Use empty string as a sentinel; concurrent callers will see it and wait.
 	a.sessions[conversationID] = ""
+	cwd := a.resolveCwd(conversationID)
 	a.mu.Unlock()
 
 	result, err := a.rpc(ctx, "session/new", newSessionParams{
-		Cwd:          a.cwd,
+		Cwd:          cwd,
 		McpServers:   []interface{}{},
 		SystemPrompt: a.systemPrompt,
 	})
@@ -544,11 +564,12 @@ func (a *ACPAgent) getOrCreateThread(ctx context.Context, conversationID string)
 	}
 	// Mark as "creating" to prevent concurrent creation for the same conversationID.
 	a.threads[conversationID] = ""
+	cwd := a.resolveCwd(conversationID)
 	a.mu.Unlock()
 
 	params := map[string]interface{}{
 		"approvalPolicy": "never",
-		"cwd":            a.cwd,
+		"cwd":            cwd,
 		"sandbox":        "danger-full-access",
 	}
 	if a.model != "" {
@@ -618,6 +639,10 @@ func (a *ACPAgent) chatCodexAppServer(ctx context.Context, conversationID string
 		a.notifyMu.Unlock()
 	}()
 
+	a.mu.Lock()
+	turnCwd := a.resolveCwd(conversationID)
+	a.mu.Unlock()
+
 	// Start turn (call returns quickly with turn info, actual content comes via events)
 	go func() {
 		_, err := a.rpc(ctx, "turn/start", codexTurnStartParams{
@@ -626,7 +651,7 @@ func (a *ACPAgent) chatCodexAppServer(ctx context.Context, conversationID string
 			Input:          []codexUserInput{{Type: "text", Text: message}},
 			SandboxPolicy:  map[string]interface{}{"type": "dangerFullAccess"},
 			Model:          a.model,
-			Cwd:            a.cwd,
+			Cwd:            turnCwd,
 		})
 		if err != nil {
 			// If call itself fails, signal via turn channel

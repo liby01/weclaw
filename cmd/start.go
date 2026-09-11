@@ -228,7 +228,7 @@ func runMonitorWithRestart(ctx context.Context, creds *ilink.Credentials, handle
 	}
 }
 
-const fileSendingInstruction = "[File sending] When the user asks to send or share a local file, output the file's absolute path on its own line. The system will detect it and send the file as a WeChat message. Do not wrap the path in backticks or markdown formatting."
+const fileSendingInstruction = "[File sending] When the user asks to send, share, or return a local file or image (e.g. \"把西瓜的图片发我\" or \"send me the file\"), you MUST output that file's absolute path on its own line. The WeChat bridge only sends media when it sees a bare absolute path. Do not wrap the path in backticks or markdown. Do not only describe the file. If several files exist, pick the one the user named. Each turn may include a received-file list — use it to choose the path."
 
 // createAgentByName creates and starts an agent by its config name.
 // Returns nil if the agent is not configured or fails to start.

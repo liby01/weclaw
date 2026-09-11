@@ -8,6 +8,27 @@ import (
 	"time"
 )
 
+func TestIsTextFile_RejectsPDF(t *testing.T) {
+	pdf := []byte("%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n")
+	if isTextFile("Akulaku公司介绍.pdf", pdf) {
+		t.Fatal("PDF must not be treated as text")
+	}
+	if shouldInlineFileContent("Akulaku公司介绍.pdf", pdf) {
+		t.Fatal("PDF must not be inlined into the prompt")
+	}
+}
+
+func TestShouldInlineFileContent_SizeCap(t *testing.T) {
+	small := []byte("hello notes")
+	if !shouldInlineFileContent("notes.txt", small) {
+		t.Fatal("expected small text file to be inlined")
+	}
+	large := []byte(strings.Repeat("a", maxInlineFileBytes+1))
+	if shouldInlineFileContent("notes.txt", large) {
+		t.Fatal("expected oversized text file not to be inlined")
+	}
+}
+
 func TestSanitizeInboxUser(t *testing.T) {
 	tests := []struct {
 		in, want string
@@ -93,5 +114,37 @@ func TestSaveIncomingFile_UniqueName(t *testing.T) {
 	}
 	if !strings.Contains(filepath.Base(second), "-2") {
 		t.Fatalf("expected collision suffix in %q", second)
+	}
+}
+
+func TestInboxInventory_RemembersAndClears(t *testing.T) {
+	h := NewHandler(nil, nil)
+	const key = "bot:user"
+	h.rememberInboxFile(key, "图片", "20260911-144305_image.jpg", "/home/claude/.weclaw/workspace/inbox/u/20260911-144305_image.jpg")
+	h.rememberInboxFile(key, "图片", "20260911-144410_image.jpg", "/home/claude/.weclaw/workspace/inbox/u/20260911-144410_image.jpg")
+
+	got := h.formatInboxInventory(key)
+	if !strings.Contains(got, "20260911-144305_image.jpg") || !strings.Contains(got, "20260911-144410_image.jpg") {
+		t.Fatalf("inventory missing paths:\n%s", got)
+	}
+	if !strings.Contains(got, "单独一行输出对应绝对路径") {
+		t.Fatalf("inventory missing send instruction:\n%s", got)
+	}
+
+	merged := h.withInboxContext(key, "把西瓜的图片发我")
+	if !strings.HasSuffix(merged, "把西瓜的图片发我") {
+		t.Fatalf("user text should be kept, got %q", merged)
+	}
+
+	h.clearInbox(key)
+	if got := h.formatInboxInventory(key); got != "" {
+		t.Fatalf("expected empty inventory after clear, got %q", got)
+	}
+}
+
+func TestWithInboxContext_Empty(t *testing.T) {
+	h := NewHandler(nil, nil)
+	if got := h.withInboxContext("bot:user", "hello"); got != "hello" {
+		t.Fatalf("got %q", got)
 	}
 }

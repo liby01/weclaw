@@ -69,6 +69,11 @@ type Handler struct {
 
 	pendingMu sync.Mutex
 	pending   map[string]*pendingMessage // conversationKey -> buffered parts
+
+	inboxMu sync.Mutex
+	inbox   map[string][]inboxRecord // conversationKey -> received files/images
+
+	userCwd map[string]string // conversationKey -> optional /cwd override
 }
 
 // NewHandler creates a new message handler.
@@ -79,6 +84,8 @@ func NewHandler(factory AgentFactory, saveDefault SaveDefaultFunc) *Handler {
 		factory:       factory,
 		saveDefault:   saveDefault,
 		pending:       make(map[string]*pendingMessage),
+		inbox:         make(map[string][]inboxRecord),
+		userCwd:       make(map[string]string),
 	}
 }
 
@@ -390,7 +397,7 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 		}
 		return
 	} else if strings.HasPrefix(trimmed, "/cwd") {
-		reply := h.handleCwd(trimmed)
+		reply := h.handleCwd(conversationKey, trimmed)
 		if err := SendTextReply(ctx, client, msg.FromUserID, reply, msg.ContextToken, clientID); err != nil {
 			log.Printf("[handler] failed to send reply to %s: %v", msg.FromUserID, err)
 		}
@@ -460,7 +467,7 @@ func (h *Handler) HandleMessage(ctx context.Context, client *ilink.Client, msg i
 	}()
 
 	// For named agent commands, download media now and dispatch immediately
-	mediaContent := h.extractMediaContent(ctx, msg)
+	mediaContent := h.extractMediaContent(ctx, conversationKey, msg)
 
 	if len(knownNames) == 1 {
 		// Single agent
@@ -536,7 +543,7 @@ func (h *Handler) coalesceAndDispatch(ctx context.Context, client *ilink.Client,
 		// Download media from all buffered raw messages (deferred to here)
 		var allMedia []agent.ContentBlock
 		for _, rawMsg := range p.rawMsgs {
-			media := h.extractMediaContent(ctx, rawMsg)
+			media := h.extractMediaContent(ctx, conversationKey, rawMsg)
 			allMedia = append(allMedia, media...)
 		}
 
@@ -594,7 +601,7 @@ func (h *Handler) sendToDefaultAgent(ctx context.Context, client *ilink.Client, 
 		reply = "[echo] " + text
 	}
 
-	h.sendReplyWithMedia(ctx, client, msg, defaultName, reply, clientID)
+	h.sendReplyWithMedia(ctx, client, msg, conversationKey, defaultName, reply, clientID)
 }
 
 // sendToNamedAgent sends the message to a specific agent and replies.
@@ -611,7 +618,7 @@ func (h *Handler) sendToNamedAgent(ctx context.Context, client *ilink.Client, ms
 	if err != nil {
 		reply = fmt.Sprintf("Error: %v", err)
 	}
-	h.sendReplyWithMedia(ctx, client, msg, name, reply, clientID)
+	h.sendReplyWithMedia(ctx, client, msg, conversationKey, name, reply, clientID)
 }
 
 // broadcastToAgents sends the message to multiple agents in parallel.
@@ -645,14 +652,14 @@ func (h *Handler) broadcastToAgents(ctx context.Context, client *ilink.Client, m
 		r := <-ch
 		reply := fmt.Sprintf("[%s] %s", r.name, r.reply)
 		clientID := NewClientID()
-		h.sendReplyWithMedia(ctx, client, msg, r.name, reply, clientID)
+		h.sendReplyWithMedia(ctx, client, msg, conversationKey, r.name, reply, clientID)
 	}
 }
 
 // sendReplyWithMedia sends a text reply and any extracted image URLs.
-func (h *Handler) sendReplyWithMedia(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, agentName, reply, clientID string) {
+func (h *Handler) sendReplyWithMedia(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, conversationKey, agentName, reply, clientID string) {
 	imageURLs := ExtractImageURLs(reply)
-	allowedRoots := h.allowedAttachmentRoots(agentName)
+	allowedRoots := h.allowedAttachmentRoots(agentName, conversationKey)
 	attachmentPaths := extractReplyAttachmentPaths(reply, allowedRoots)
 
 	var sentPaths []string
@@ -693,19 +700,16 @@ func (h *Handler) sendReplyWithMedia(ctx context.Context, client *ilink.Client, 
 	}
 }
 
-func (h *Handler) allowedAttachmentRoots(agentName string) []string {
-	roots := []string{defaultAttachmentWorkspace()}
-
-	h.mu.RLock()
-	agentDir := h.agentWorkDirs[agentName]
-	extraRoots := h.agentAllowedRoots[agentName]
-	h.mu.RUnlock()
-
-	if agentDir != "" {
-		roots = append(roots, agentDir)
+func (h *Handler) allowedAttachmentRoots(_, conversationKey string) []string {
+	if conversationKey == "" {
+		return nil
 	}
-	roots = append(roots, extraRoots...)
 
+	userDir := userWorkspaceDir(userIDFromConversationKey(conversationKey))
+	roots := []string{userDir}
+	if custom := h.resolveConversationCwd(conversationKey); custom != "" && custom != userDir {
+		roots = append(roots, custom)
+	}
 	return roots
 }
 
@@ -714,6 +718,8 @@ func (h *Handler) chatWithAgent(ctx context.Context, ag agent.Agent, userID, mes
 	info := ag.Info()
 	log.Printf("[handler] dispatching to agent (%s) for %s", info, userID)
 
+	h.applyConversationCwd(ag, userID)
+	message = h.withInboxContext(userID, message)
 	start := time.Now()
 	reply, err := ag.Chat(ctx, userID, message)
 	elapsed := time.Since(start)
@@ -747,6 +753,9 @@ func (h *Handler) chatWithAgentMultiModal(ctx context.Context, ag agent.Agent, u
 		return h.chatWithAgent(ctx, ag, userID, text)
 	}
 
+	h.applyConversationCwd(ag, userID)
+	text = h.withInboxContext(userID, text)
+
 	// Build content blocks: text first, then media
 	var content []agent.ContentBlock
 	if text != "" {
@@ -771,7 +780,7 @@ func (h *Handler) chatWithAgentMultiModal(ctx context.Context, ag agent.Agent, u
 }
 
 // extractMediaContent downloads media from message items and returns content blocks.
-func (h *Handler) extractMediaContent(ctx context.Context, msg ilink.WeixinMessage) []agent.ContentBlock {
+func (h *Handler) extractMediaContent(ctx context.Context, conversationKey string, msg ilink.WeixinMessage) []agent.ContentBlock {
 	var blocks []agent.ContentBlock
 
 	for _, item := range msg.ItemList {
@@ -795,10 +804,11 @@ func (h *Handler) extractMediaContent(ctx context.Context, msg ilink.WeixinMessa
 			}
 			log.Printf("[handler] downloaded image from %s (%d bytes, %s)", msg.FromUserID, len(data), mediaType)
 
-			if savedPath, saveErr := saveIncomingFile(defaultAttachmentWorkspace(), msg.FromUserID, "image"+detectImageExt(data), data, time.Now()); saveErr != nil {
+			if savedPath, saveErr := saveIncomingFile(userWorkspaceDir(msg.FromUserID), msg.FromUserID, "image"+detectImageExt(data), data, time.Now()); saveErr != nil {
 				log.Printf("[handler] failed to save image from %s: %v", msg.FromUserID, saveErr)
 			} else {
 				log.Printf("[handler] saved image to %s", savedPath)
+				h.rememberInboxFile(conversationKey, "图片", filepath.Base(savedPath), savedPath)
 				blocks = append(blocks, agent.ContentBlock{
 					Type: "text",
 					Text: fmt.Sprintf("[收到图片] 已保存到: %s", savedPath),
@@ -815,7 +825,7 @@ func (h *Handler) extractMediaContent(ctx context.Context, msg ilink.WeixinMessa
 			if item.FileItem == nil {
 				continue
 			}
-			block := h.handleFileItem(ctx, msg.FromUserID, item.FileItem)
+			block := h.handleFileItem(ctx, conversationKey, msg.FromUserID, item.FileItem)
 			if block != nil {
 				blocks = append(blocks, *block)
 			}
@@ -847,7 +857,7 @@ func (h *Handler) downloadMediaItem(ctx context.Context, url string, media *ilin
 }
 
 // handleFileItem downloads a file and returns a text content block describing it.
-func (h *Handler) handleFileItem(ctx context.Context, fromUserID string, file *ilink.FileItem) *agent.ContentBlock {
+func (h *Handler) handleFileItem(ctx context.Context, conversationKey, fromUserID string, file *ilink.FileItem) *agent.ContentBlock {
 	if file.Media == nil || file.Media.EncryptQueryParam == "" {
 		log.Printf("[handler] file has no media info from %s", fromUserID)
 		return &agent.ContentBlock{
@@ -867,14 +877,15 @@ func (h *Handler) handleFileItem(ctx context.Context, fromUserID string, file *i
 
 	log.Printf("[handler] downloaded file %s from %s (%d bytes)", file.FileName, fromUserID, len(data))
 
-	savedPath, saveErr := saveIncomingFile(defaultAttachmentWorkspace(), fromUserID, file.FileName, data, time.Now())
+	savedPath, saveErr := saveIncomingFile(userWorkspaceDir(fromUserID), fromUserID, file.FileName, data, time.Now())
 	if saveErr != nil {
 		log.Printf("[handler] failed to save file %s from %s: %v", file.FileName, fromUserID, saveErr)
 	} else {
 		log.Printf("[handler] saved file %s to %s", file.FileName, savedPath)
+		h.rememberInboxFile(conversationKey, "文件", file.FileName, savedPath)
 	}
 
-	if isTextFile(file.FileName, data) {
+	if shouldInlineFileContent(file.FileName, data) {
 		text := fmt.Sprintf("[文件: %s]\n%s", file.FileName, string(data))
 		if savedPath != "" {
 			text = fmt.Sprintf("[文件: %s]\n路径: %s\n%s", file.FileName, savedPath, string(data))
@@ -885,7 +896,7 @@ func (h *Handler) handleFileItem(ctx context.Context, fromUserID string, file *i
 	if savedPath != "" {
 		return &agent.ContentBlock{
 			Type: "text",
-			Text: fmt.Sprintf("[收到文件: %s, 大小: %d 字节]\n已保存到: %s\n请读取该文件。", file.FileName, len(data), savedPath),
+			Text: fmt.Sprintf("[收到文件: %s, 大小: %d 字节]\n已保存到: %s\n请用 Read 工具按需读取，不要把整个文件一次性载入上下文。", file.FileName, len(data), savedPath),
 		}
 	}
 
@@ -895,17 +906,39 @@ func (h *Handler) handleFileItem(ctx context.Context, fromUserID string, file *i
 	}
 }
 
+// maxInlineFileBytes is the largest text file we embed directly into the
+// agent prompt. Larger files are saved to disk and only the path is sent.
+const maxInlineFileBytes = 32 * 1024
+
+func shouldInlineFileContent(name string, data []byte) bool {
+	return len(data) <= maxInlineFileBytes && isTextFile(name, data)
+}
+
 // isTextFile checks if a file appears to be text-based by name and content.
 func isTextFile(name string, data []byte) bool {
 	ext := strings.ToLower(filepath.Ext(name))
 	switch ext {
+	case ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+		".zip", ".tar", ".gz", ".7z", ".rar", ".bz2",
+		".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg",
+		".mp4", ".mov", ".webm", ".mkv", ".avi",
+		".mp3", ".wav", ".flac", ".aac", ".ogg", ".silk", ".amr",
+		".exe", ".dll", ".so", ".dylib", ".bin", ".wasm":
+		return false
 	case ".txt", ".md", ".csv", ".json", ".xml", ".yaml", ".yml",
 		".html", ".css", ".js", ".ts", ".py", ".go", ".java",
 		".c", ".cpp", ".h", ".rs", ".rb", ".sh", ".bat", ".ps1",
 		".sql", ".log", ".ini", ".conf", ".cfg", ".toml", ".env":
 		return true
 	}
-	// Check if content looks like text (no null bytes in first 512 bytes)
+
+	if len(data) >= 5 && string(data[:5]) == "%PDF-" {
+		return false
+	}
+	if len(data) >= 2 && data[0] == 'P' && data[1] == 'K' {
+		return false
+	}
+
 	check := data
 	if len(check) > 512 {
 		check = check[:512]
@@ -968,7 +1001,9 @@ func (h *Handler) resetDefaultSession(ctx context.Context, userID string) string
 		return "No agent running."
 	}
 	name := ag.Info().Name
+	h.applyConversationCwd(ag, userID)
 	sessionID, err := ag.ResetSession(ctx, userID)
+	h.clearInbox(userID)
 	if err != nil {
 		log.Printf("[handler] reset session failed for %s: %v", userID, err)
 		return fmt.Sprintf("Failed to reset session: %v", err)
@@ -979,17 +1014,11 @@ func (h *Handler) resetDefaultSession(ctx context.Context, userID string) string
 	return fmt.Sprintf("已创建新的%s会话", name)
 }
 
-// handleCwd handles the /cwd command. It updates the working directory for all running agents.
-func (h *Handler) handleCwd(trimmed string) string {
+// handleCwd handles the /cwd command for the current conversation only.
+func (h *Handler) handleCwd(conversationKey, trimmed string) string {
 	arg := strings.TrimSpace(strings.TrimPrefix(trimmed, "/cwd"))
 	if arg == "" {
-		// No path provided — show current cwd of default agent
-		ag := h.getDefaultAgent()
-		if ag == nil {
-			return "No agent running."
-		}
-		info := ag.Info()
-		return fmt.Sprintf("cwd: (check agent config)\nagent: %s", info.Name)
+		return fmt.Sprintf("cwd: %s", h.resolveConversationCwd(conversationKey))
 	}
 
 	// Expand ~ to home directory
@@ -1020,24 +1049,24 @@ func (h *Handler) handleCwd(trimmed string) string {
 		return fmt.Sprintf("Not a directory: %s", absPath)
 	}
 
-	// Update cwd on all running agents
+	h.mu.Lock()
+	if h.userCwd == nil {
+		h.userCwd = make(map[string]string)
+	}
+	h.userCwd[conversationKey] = absPath
+	h.mu.Unlock()
+
 	h.mu.RLock()
-	agents := make(map[string]agent.Agent, len(h.agents))
-	for name, ag := range h.agents {
-		agents[name] = ag
+	agents := make([]agent.Agent, 0, len(h.agents))
+	for _, ag := range h.agents {
+		agents = append(agents, ag)
 	}
 	h.mu.RUnlock()
 
-	for name, ag := range agents {
-		ag.SetCwd(absPath)
-		log.Printf("[handler] updated cwd for agent %s: %s", name, absPath)
+	for _, ag := range agents {
+		ag.SetConversationCwd(conversationKey, absPath)
 	}
-
-	h.mu.Lock()
-	for name := range agents {
-		h.agentWorkDirs[name] = absPath
-	}
-	h.mu.Unlock()
+	log.Printf("[handler] updated cwd for %s: %s", conversationKey, absPath)
 
 	return fmt.Sprintf("cwd: %s", absPath)
 }
