@@ -794,6 +794,17 @@ func (h *Handler) extractMediaContent(ctx context.Context, msg ilink.WeixinMessa
 				mediaType = "image/webp"
 			}
 			log.Printf("[handler] downloaded image from %s (%d bytes, %s)", msg.FromUserID, len(data), mediaType)
+
+			if savedPath, saveErr := saveIncomingFile(defaultAttachmentWorkspace(), msg.FromUserID, "image"+detectImageExt(data), data, time.Now()); saveErr != nil {
+				log.Printf("[handler] failed to save image from %s: %v", msg.FromUserID, saveErr)
+			} else {
+				log.Printf("[handler] saved image to %s", savedPath)
+				blocks = append(blocks, agent.ContentBlock{
+					Type: "text",
+					Text: fmt.Sprintf("[收到图片] 已保存到: %s", savedPath),
+				})
+			}
+
 			blocks = append(blocks, agent.ContentBlock{
 				Type:      "image",
 				Data:      base64.StdEncoding.EncodeToString(data),
@@ -856,16 +867,31 @@ func (h *Handler) handleFileItem(ctx context.Context, fromUserID string, file *i
 
 	log.Printf("[handler] downloaded file %s from %s (%d bytes)", file.FileName, fromUserID, len(data))
 
+	savedPath, saveErr := saveIncomingFile(defaultAttachmentWorkspace(), fromUserID, file.FileName, data, time.Now())
+	if saveErr != nil {
+		log.Printf("[handler] failed to save file %s from %s: %v", file.FileName, fromUserID, saveErr)
+	} else {
+		log.Printf("[handler] saved file %s to %s", file.FileName, savedPath)
+	}
+
 	if isTextFile(file.FileName, data) {
+		text := fmt.Sprintf("[文件: %s]\n%s", file.FileName, string(data))
+		if savedPath != "" {
+			text = fmt.Sprintf("[文件: %s]\n路径: %s\n%s", file.FileName, savedPath, string(data))
+		}
+		return &agent.ContentBlock{Type: "text", Text: text}
+	}
+
+	if savedPath != "" {
 		return &agent.ContentBlock{
 			Type: "text",
-			Text: fmt.Sprintf("[文件: %s]\n%s", file.FileName, string(data)),
+			Text: fmt.Sprintf("[收到文件: %s, 大小: %d 字节]\n已保存到: %s\n请读取该文件。", file.FileName, len(data), savedPath),
 		}
 	}
 
 	return &agent.ContentBlock{
 		Type: "text",
-		Text: fmt.Sprintf("[收到二进制文件: %s, 大小: %s 字节]", file.FileName, file.Len),
+		Text: fmt.Sprintf("[收到二进制文件: %s, 大小: %s 字节，保存失败: %v]", file.FileName, file.Len, saveErr),
 	}
 }
 

@@ -1,3 +1,5 @@
+//go:build per_user_workspace
+
 package messaging
 
 import (
